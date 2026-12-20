@@ -17,6 +17,7 @@ pub enum LayoutRow {
     Header {
         label: String,
         count: usize,
+        range: Range<usize>,
         y: f32,
         height: f32,
     },
@@ -80,6 +81,7 @@ impl GridLayout {
             self.rows.push(LayoutRow::Header {
                 label: format_day_label(bucket),
                 count,
+                range: start..idx,
                 y,
                 height: HEADER_HEIGHT,
             });
@@ -182,5 +184,12 @@ mod tests {
         let visible = layout.visible_row_range(50_000.0, 900.0, 1);
         assert!(!visible.is_empty());
         assert!(visible.len() < 40);
+        let first_header = layout.rows.iter().find_map(|r| match r {
+            LayoutRow::Header { count, range, .. } => Some((*count, range.clone())),
+            LayoutRow::Items { .. } => None,
+        });
+        let (count, range) = first_header.expect("header present");
+        assert_eq!(range.start, 0);
+        assert_eq!(range.len(), count);
     }
 }

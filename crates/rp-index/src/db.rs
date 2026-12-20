@@ -92,6 +92,16 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Update only `last_seen` for a known device (called on disconnect to start offline timeout).
+    pub fn touch_device_last_seen(&self, device_id: &str, now_ts: i64) -> Result<(), IndexError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE devices SET last_seen = ?1 WHERE id = ?2",
+            params![now_ts, device_id],
+        )?;
+        Ok(())
+    }
+
     /// List previously seen devices ordered by most recently connected first.
     pub fn list_devices(&self) -> Result<Vec<CachedDevice>, IndexError> {
         let conn = self.lock()?;
@@ -690,4 +700,28 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
         [],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_device_last_seen_updates_timestamp() -> Result<(), IndexError> {
+        let db = IndexDb::open_in_memory()?;
+        let info = DeviceInfo {
+            id: DeviceId("dev-1".to_string()),
+            name: "Test Phone".to_string(),
+            kind: DeviceKind::Android,
+            transport_name: "wpd".to_string(),
+            supports_favorites: false,
+            read_only_note: String::new(),
+        };
+        db.upsert_device(&info, 1_000)?;
+        db.touch_device_last_seen("dev-1", 2_500)?;
+        let devices = db.list_devices()?;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].last_seen, 2_500);
+        Ok(())
+    }
 }

@@ -41,12 +41,14 @@ use crate::icons::{self, Icon};
 use crate::settings::save_settings;
 use crate::theme::{
     Palette, ALBUM_CARD_W, CONTROL_H, FOCUS_RING_W, FONT_BODY, FONT_CAPTION, FONT_SECONDARY,
-    FONT_SECTION, FONT_TITLE, ICON_SIZE, INSPECTOR_W, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-    RADIUS_THUMB, SECTION_HEADER_H, SETTINGS_MAX_W, SIDEBAR_W, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    SPACE_5, SPACE_6, TOOLBAR_H, TRANSITION_SECS,
+    FONT_SECTION, FONT_TITLE, ICON_SIZE, INSPECTOR_W, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL,
+    RADIUS_PILL, RADIUS_THUMB, SECTION_HEADER_H, SETTINGS_MAX_W, SIDEBAR_W, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_4, SPACE_5, SPACE_6, TOOLBAR_H, TRANSITION_SECS,
 };
 
 const MAX_GPU_TEXTURES: usize = 240;
+const OFFLINE_CACHE_GRACE_SECS: i64 = 15 * 60;
+const OFFLINE_CACHE_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// Startup overrides passed from CLI flags (used for testing / deterministic screenshots).
 #[derive(Debug, Clone, Default)]
@@ -194,6 +196,8 @@ pub struct RustyPhotosApp {
     pending_select_first: bool,
     pending_open_dates_dropdown: bool,
     pending_seed_bin: usize,
+    offline_since: Option<Instant>,
+    offline_cleared: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +362,8 @@ impl RustyPhotosApp {
             pending_select_first: launch.select_first,
             pending_open_dates_dropdown: launch.open_dropdown_dates,
             pending_seed_bin: launch.seed_bin,
+            offline_since: None,
+            offline_cleared: false,
         };
 
         if let Some(count) = launch.mock_count {
@@ -365,17 +371,27 @@ impl RustyPhotosApp {
         } else {
             if let Ok(devices) = app.db.list_devices() {
                 if let Some(recent) = devices.first() {
-                    app.active_device = Some(DeviceInfo {
-                        id: rp_core::DeviceId(recent.id.clone()),
-                        name: recent.name.clone(),
-                        kind: recent.kind,
-                        transport_name: "cache".to_string(),
-                        supports_favorites: recent.kind == DeviceKind::Mock,
-                        read_only_note: EN.hint_offline_cache.to_string(),
-                    });
-                    app.supports_favorites = recent.kind == DeviceKind::Mock;
-                    app.status_note = EN.hint_offline_cache.to_string();
-                    app.reload_from_db();
+                    let now_ts = unix_now();
+                    if is_cache_expired(recent.last_seen, now_ts) {
+                        app.offline_cleared = true;
+                        app.status_note = String::new();
+                    } else {
+                        let age_secs = now_ts.saturating_sub(recent.last_seen).max(0) as u64;
+                        app.offline_since = Instant::now()
+                            .checked_sub(Duration::from_secs(age_secs))
+                            .or_else(|| Some(Instant::now()));
+                        app.active_device = Some(DeviceInfo {
+                            id: rp_core::DeviceId(recent.id.clone()),
+                            name: recent.name.clone(),
+                            kind: recent.kind,
+                            transport_name: "cache".to_string(),
+                            supports_favorites: recent.kind == DeviceKind::Mock,
+                            read_only_note: EN.hint_offline_cache.to_string(),
+                        });
+                        app.supports_favorites = recent.kind == DeviceKind::Mock;
+                        app.status_note = EN.hint_offline_cache.to_string();
+                        app.reload_from_db();
+                    }
                 }
             }
             app.trigger_device_discovery();
@@ -524,6 +540,25 @@ impl RustyPhotosApp {
         }
     }
 
+    fn clear_displayed_cache(&mut self) {
+        self.active_device = None;
+        self.supports_favorites = false;
+        self.status_note.clear();
+        self.last_progress = None;
+        self.albums.clear();
+        self.bin_count = 0;
+        self.items.clear();
+        self.selected_ids.clear();
+        self.last_selected_index = None;
+        self.focused_index = None;
+        self.viewer = None;
+        self.undo_stack.clear();
+        self.confirm_permanent_delete = None;
+        self.textures.clear();
+        self.layout_dirty = true;
+        self.offline_cleared = true;
+    }
+
     fn move_items_to_recycle_bin(&mut self, ids: Vec<i64>) {
         if ids.is_empty() {
             return;
@@ -648,6 +683,8 @@ impl RustyPhotosApp {
             need_repaint = true;
             match ev {
                 BackendEvent::Connected { info, transport } => {
+                    self.offline_since = None;
+                    self.offline_cleared = false;
                     self.supports_favorites = info.supports_favorites;
                     self.status_note = info.read_only_note.clone();
                     self.active_device = Some(info.clone());
@@ -664,9 +701,14 @@ impl RustyPhotosApp {
                     if let Some(cancel) = self.scan_cancel.take() {
                         cancel.store(true, Ordering::Relaxed);
                     }
+                    if let Some(dev_id) = self.active_device_id().map(ToOwned::to_owned) {
+                        let _ = self.db.touch_device_last_seen(&dev_id, unix_now());
+                    }
                     self.active_transport = None;
                     self.thumb_pool.set_transport(None);
                     self.device_state = DeviceState::Disconnected;
+                    self.offline_since = Some(Instant::now());
+                    self.offline_cleared = false;
                     self.status_note = EN.hint_offline_cache.to_string();
                 }
                 BackendEvent::IndexUpdate(prog) => {
@@ -888,6 +930,21 @@ impl RustyPhotosApp {
         if need_db_refresh {
             self.last_grid_refresh = Instant::now();
             self.reload_from_db();
+        }
+        if self.active_transport.is_none() && !self.offline_cleared {
+            if let Some(since) = self.offline_since {
+                let elapsed = since.elapsed();
+                if elapsed >= OFFLINE_CACHE_GRACE {
+                    self.clear_displayed_cache();
+                    need_repaint = true;
+                } else {
+                    ctx.request_repaint_after(
+                        OFFLINE_CACHE_GRACE
+                            .saturating_sub(elapsed)
+                            .min(Duration::from_secs(30)),
+                    );
+                }
+            }
         }
         if need_repaint {
             ctx.request_repaint();
@@ -2185,6 +2242,7 @@ impl RustyPhotosApp {
         }
 
         let mut clicked_action: Option<(usize, bool, bool)> = None;
+        let mut toggle_date_range: Option<(std::ops::Range<usize>, bool)> = None;
         let mut to_enqueue: Vec<(MediaSummary, ThumbPriority)> = Vec::new();
         let mut tile_rects: Vec<(usize, Rect)> = Vec::new();
 
@@ -2221,16 +2279,131 @@ impl RustyPhotosApp {
                     let row = &self.grid_layout.rows[row_idx];
                     match row {
                         LayoutRow::Header {
-                            label, count, y, ..
+                            label,
+                            count,
+                            range,
+                            y,
+                            ..
                         } => {
                             let y_pos = origin.y + *y;
+                            let cy = y_pos + SECTION_HEADER_H * 0.56;
+                            let heading = format!("{label}  ({count})");
+                            let head_font = Palette::semibold(FONT_SECTION);
+                            let head_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    heading.clone(),
+                                    head_font.clone(),
+                                    pal.text_primary,
+                                )
+                                .size()
+                                .x;
                             ui.painter().text(
-                                pos2(origin.x, y_pos + SECTION_HEADER_H * 0.56),
+                                pos2(origin.x, cy),
                                 Align2::LEFT_CENTER,
-                                format!("{label}  ({count})"),
-                                Palette::semibold(FONT_SECTION),
+                                heading,
+                                head_font,
                                 pal.text_primary,
                             );
+
+                            let sel_count = range
+                                .clone()
+                                .filter(|&idx| {
+                                    self.items
+                                        .get(idx)
+                                        .is_some_and(|m| self.selected_ids.contains(&m.id))
+                                })
+                                .count();
+                            let all_sel = *count > 0 && sel_count == *count;
+                            let part_sel = sel_count > 0 && !all_sel;
+                            let chip_lbl = if all_sel {
+                                "Selected".to_string()
+                            } else if part_sel {
+                                format!("{sel_count} selected")
+                            } else {
+                                "Select".to_string()
+                            };
+                            let lbl_font = Palette::regular(FONT_CAPTION);
+                            let lbl_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    chip_lbl.clone(),
+                                    lbl_font.clone(),
+                                    pal.text_caption,
+                                )
+                                .size()
+                                .x;
+                            let chip_w = 16.0 + SPACE_2 + lbl_w + SPACE_2;
+                            let chip_rect = Rect::from_min_size(
+                                pos2(origin.x + head_w + SPACE_3, cy - 12.0),
+                                vec2(chip_w, 24.0),
+                            );
+                            let chip_resp = ui.interact(
+                                chip_rect,
+                                Id::new(("date_sel", range.start, *count)),
+                                Sense::click(),
+                            );
+                            let ease = |raw: f32| 1.0 - (1.0 - raw).powi(3);
+                            let hov = ease(ui.ctx().animate_bool_with_time(
+                                chip_resp.id.with("h"),
+                                chip_resp.hovered(),
+                                TRANSITION_SECS,
+                            ));
+                            let chip_bg = if chip_resp.hovered() || all_sel || part_sel {
+                                Palette::lerp_color(Color32::TRANSPARENT, pal.hover, hov.max(0.4))
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(
+                                chip_rect,
+                                CornerRadius::same(RADIUS_CONTROL as u8),
+                                chip_bg,
+                            );
+                            let box_rect = Rect::from_center_size(
+                                pos2(chip_rect.left() + 10.0, cy),
+                                vec2(14.0, 14.0),
+                            );
+                            let box_bg = if all_sel || part_sel {
+                                Palette::lerp_color(pal.accent, pal.accent_hover, hov)
+                            } else {
+                                Palette::lerp_color(pal.control_fill, pal.selected, hov)
+                            };
+                            ui.painter().rect_filled(
+                                box_rect,
+                                CornerRadius::same(RADIUS_CHECK as u8),
+                                box_bg,
+                            );
+                            if all_sel {
+                                icons::paint(
+                                    ui.painter(),
+                                    box_rect.shrink(2.5),
+                                    Icon::Check,
+                                    pal.accent_check,
+                                );
+                            } else if part_sel {
+                                let dash =
+                                    Rect::from_center_size(box_rect.center(), vec2(7.0, 2.0));
+                                ui.painter().rect_filled(
+                                    dash,
+                                    CornerRadius::same(1),
+                                    pal.accent_check,
+                                );
+                            }
+                            let txt_color = if all_sel || part_sel || chip_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_caption
+                            };
+                            ui.painter().text(
+                                pos2(box_rect.right() + SPACE_1 + 2.0, cy),
+                                Align2::LEFT_CENTER,
+                                chip_lbl,
+                                lbl_font,
+                                txt_color,
+                            );
+                            if chip_resp.clicked() {
+                                toggle_date_range = Some((range.clone(), all_sel));
+                            }
                         }
                         LayoutRow::Items { range, y, .. } => {
                             let is_margin = *y + tile_sz < viewport.top() || *y > viewport.bottom();
@@ -2377,6 +2550,18 @@ impl RustyPhotosApp {
 
         for (item, prio) in to_enqueue {
             self.request_thumbnail(&item, prio);
+        }
+
+        if let Some((range, deselect)) = toggle_date_range {
+            for idx in range {
+                if let Some(item) = self.items.get(idx) {
+                    if deselect {
+                        self.selected_ids.remove(&item.id);
+                    } else {
+                        self.selected_ids.insert(item.id);
+                    }
+                }
+            }
         }
 
         if let Some((idx, ctrl, shift)) = clicked_action {
@@ -3078,7 +3263,7 @@ impl RustyPhotosApp {
                             .retain(|ev| !matches!(ev, egui::Event::MouseWheel { .. }));
                     });
                     if canvas_resp.hovered() {
-                        let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        let factor = viewer_zoom_factor(scroll_y);
                         viewer.zoom = (viewer.zoom * factor).clamp(0.5, 8.0);
                     }
                 }
@@ -3676,4 +3861,47 @@ fn disambiguate_album_names(mut albums: Vec<Album>) -> Vec<Album> {
         }
     }
     albums
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_cache_expired(last_seen_ts: i64, now_ts: i64) -> bool {
+    now_ts.saturating_sub(last_seen_ts) > OFFLINE_CACHE_GRACE_SECS
+}
+
+/// Gentle, proportional viewer zoom step so trackpads and high-res wheels stay controllable.
+fn viewer_zoom_factor(scroll_y: f32) -> f32 {
+    1.05_f32.powf((scroll_y / 50.0).clamp(-2.0, 2.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_cache_expires_strictly_after_15_minutes() {
+        assert!(!is_cache_expired(1_000, 1_000));
+        assert!(!is_cache_expired(1_000, 1_000 + OFFLINE_CACHE_GRACE_SECS));
+        assert!(is_cache_expired(
+            1_000,
+            1_000 + OFFLINE_CACHE_GRACE_SECS + 1
+        ));
+    }
+
+    #[test]
+    fn viewer_zoom_factor_scales_gently_and_clamps() {
+        let micro = viewer_zoom_factor(4.0);
+        assert!(micro > 1.0 && micro < 1.01);
+        let notch_in = viewer_zoom_factor(50.0);
+        assert!((notch_in - 1.05).abs() < 0.001);
+        let notch_out = viewer_zoom_factor(-50.0);
+        assert!((notch_out - (1.0 / 1.05)).abs() < 0.001);
+        let huge = viewer_zoom_factor(500.0);
+        assert!((huge - 1.05_f32.powf(2.0)).abs() < 0.001);
+    }
 }
