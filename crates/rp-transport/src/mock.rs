@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,7 +27,7 @@ const ALBUMS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct MockTransport {
     info: DeviceInfo,
-    entries: Arc<Vec<RemoteEntry>>,
+    entries: Arc<Mutex<Vec<RemoteEntry>>>,
 }
 
 impl MockTransport {
@@ -95,7 +95,7 @@ impl MockTransport {
                 supports_favorites: true,
                 read_only_note: "Synthetic demo library (no phone connected).".to_string(),
             },
-            entries: Arc::new(entries),
+            entries: Arc::new(Mutex::new(entries)),
         }
     }
 
@@ -110,7 +110,7 @@ impl MockTransport {
                 supports_favorites: true,
                 read_only_note: "Test transport".to_string(),
             },
-            entries: Arc::new(entries),
+            entries: Arc::new(Mutex::new(entries)),
         }
     }
 
@@ -133,10 +133,12 @@ impl DeviceTransport for MockTransport {
     }
 
     fn list_media(&self) -> BoxStream<'_, Result<RemoteEntry, TransportError>> {
-        let entries = Arc::clone(&self.entries);
-        Box::pin(stream::iter(
-            (0..entries.len()).map(move |i| Ok(entries[i].clone())),
-        ))
+        let snapshot: Vec<Result<RemoteEntry, TransportError>> = self
+            .entries
+            .lock()
+            .map(|g| g.iter().cloned().map(Ok).collect())
+            .unwrap_or_default();
+        Box::pin(stream::iter(snapshot))
     }
 
     async fn read_thumbnail(&self, id: &RemoteId) -> Result<Option<Vec<u8>>, TransportError> {
@@ -163,6 +165,20 @@ impl DeviceTransport for MockTransport {
         Box::pin(stream::once(async {
             DeviceEvent::StateChanged(DeviceState::Ready)
         }))
+    }
+
+    async fn delete_media(&self, id: &RemoteId) -> Result<(), TransportError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| TransportError::Backend("mock lock poisoned".to_string()))?;
+        let before = guard.len();
+        guard.retain(|e| e.remote_id != *id);
+        if guard.len() == before {
+            Err(TransportError::NotFound(id.0.clone()))
+        } else {
+            Ok(())
+        }
     }
 }
 

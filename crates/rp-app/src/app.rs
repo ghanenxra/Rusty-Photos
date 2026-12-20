@@ -1,16 +1,17 @@
-//! Main `eframe`/`egui` application state, background event loop, virtualized gallery,
-//! full-screen zoom/pan viewer, multi-select exporter, and settings view.
+//! Main `eframe`/`egui` application: Windows 11 Fluent-style gallery UI, Recycle Bin with
+//! `Del` / `Ctrl+Z` undo and confirmed permanent deletion, All Photos folder include filter,
+//! full-screen zoom/pan viewer, multi-select exporter, and settings.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Key, Layout, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, Id, Key, Layout, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui,
 };
 use rp_core::format::{format_bytes, format_duration};
 use rp_core::strings::EN;
@@ -30,13 +31,31 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::components::{
+    action_button, dropdown_button, fluent_checkbox, icon_button, search_box, segmented_control,
+    size_slider, ButtonVariant,
+};
 use crate::exporter::export_items;
-use crate::grid::{GridLayout, LayoutRow, GRID_GAP, HEADER_HEIGHT};
+use crate::grid::{GridLayout, LayoutRow, GRID_GAP};
 use crate::icons::{self, Icon};
 use crate::settings::save_settings;
-use crate::theme::Palette;
+use crate::theme::{
+    Palette, ALBUM_CARD_W, CONTROL_H, FOCUS_RING_W, FONT_BODY, FONT_CAPTION, FONT_SECONDARY,
+    FONT_SECTION, FONT_TITLE, ICON_SIZE, INSPECTOR_W, RADIUS_CARD, RADIUS_CONTROL, RADIUS_THUMB,
+    SECTION_HEADER_H, SIDEBAR_W, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TOOLBAR_H,
+};
 
 const MAX_GPU_TEXTURES: usize = 240;
+
+/// Startup overrides passed from CLI flags (used for testing / deterministic screenshots).
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub mock_count: Option<usize>,
+    pub theme_override: Option<ThemeMode>,
+    pub scale_override: Option<f32>,
+    pub initial_view: Option<GalleryView>,
+    pub skip_first_run: bool,
+}
 
 enum BackendEvent {
     Connected {
@@ -60,6 +79,12 @@ enum BackendEvent {
     },
     ExportUpdate(ExportProgress),
     ExportFinished(ExportResult),
+    PermanentDeleteFinished {
+        deleted_ids: Vec<i64>,
+        deleted_hashes: Vec<String>,
+        failed: usize,
+        first_error: Option<String>,
+    },
 }
 
 struct ViewerState {
@@ -79,6 +104,14 @@ struct DragSelectState {
     active: bool,
     origin: egui::Pos2,
     current: egui::Pos2,
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    message: String,
+    can_undo: bool,
+    is_error: bool,
+    created_at: Instant,
 }
 
 /// Top-level RustyPhotos desktop application.
@@ -108,6 +141,7 @@ pub struct RustyPhotosApp {
     date_preset: DatePreset,
     search_text: String,
     albums: Vec<Album>,
+    bin_count: u64,
     items: Vec<MediaSummary>,
     grid_layout: GridLayout,
     layout_dirty: bool,
@@ -121,17 +155,24 @@ pub struct RustyPhotosApp {
     focused_index: Option<usize>,
     drag_select: DragSelectState,
 
+    // Recycle Bin undo stack (most recent batch of soft-deleted item IDs) + confirmation modal.
+    undo_stack: Vec<Vec<i64>>,
+    confirm_permanent_delete: Option<Vec<MediaSummary>>,
+    permanent_delete_busy: bool,
+    toast: Option<Toast>,
+
     viewer: Option<ViewerState>,
     viewer_gen: Arc<AtomicU64>,
 
     export_conflict: ExportConflict,
     export_progress: Option<ExportProgress>,
     export_cancel: Option<Arc<AtomicBool>>,
-    export_banner: Option<(String, bool)>,
 
     cache_stats: CacheStats,
     confirm_clear_cache: bool,
     temp_video_files: Vec<PathBuf>,
+    scale_override: Option<f32>,
+    applied_scale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +184,8 @@ enum DatePreset {
 }
 
 impl DatePreset {
+    const ALL: [DatePreset; 4] = [Self::All, Self::Last7Days, Self::Last30Days, Self::LastYear];
+
     fn label(self) -> &'static str {
         match self {
             Self::All => "All dates",
@@ -173,14 +216,22 @@ impl DatePreset {
 }
 
 impl RustyPhotosApp {
-    /// Construct the application, open WAL cache, restore offline library, and start USB watcher.
+    /// Construct the application, install Segoe UI Variable fonts, restore cache, and start watcher.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         base_dir: PathBuf,
-        settings: AppSettings,
+        mut settings: AppSettings,
         rt: Arc<Runtime>,
-        mock_count: Option<usize>,
+        launch: LaunchOptions,
     ) -> anyhow::Result<Self> {
+        if let Some(t) = launch.theme_override {
+            settings.theme = t;
+        }
+        if launch.skip_first_run {
+            settings.first_run_acknowledged = true;
+        }
+
+        Palette::install_fonts(&cc.egui_ctx);
         let palette = Palette::resolve(settings.theme);
         palette.apply(&cc.egui_ctx);
 
@@ -232,6 +283,8 @@ impl RustyPhotosApp {
             }
         });
 
+        let initial_view = launch.initial_view.unwrap_or(GalleryView::AllPhotos);
+
         let mut app = Self {
             base_dir,
             settings,
@@ -250,11 +303,12 @@ impl RustyPhotosApp {
             supports_favorites: false,
             scan_cancel: None,
             last_progress: None,
-            view: GalleryView::AllPhotos,
+            view: initial_view,
             filter_kind: None,
             date_preset: DatePreset::All,
             search_text: String::new(),
             albums: Vec::new(),
+            bin_count: 0,
             items: Vec::new(),
             grid_layout: GridLayout::default(),
             layout_dirty: true,
@@ -265,21 +319,25 @@ impl RustyPhotosApp {
             last_selected_index: None,
             focused_index: None,
             drag_select: DragSelectState::default(),
+            undo_stack: Vec::new(),
+            confirm_permanent_delete: None,
+            permanent_delete_busy: false,
+            toast: None,
             viewer: None,
             viewer_gen: Arc::new(AtomicU64::new(0)),
             export_conflict: ExportConflict::Rename,
             export_progress: None,
             export_cancel: None,
-            export_banner: None,
             cache_stats,
             confirm_clear_cache: false,
             temp_video_files: Vec::new(),
+            scale_override: launch.scale_override,
+            applied_scale: false,
         };
 
-        if let Some(count) = mock_count {
+        if let Some(count) = launch.mock_count {
             app.start_mock_device(count);
         } else {
-            // Instant offline cached startup (<2s) before touching USB.
             if let Ok(devices) = app.db.list_devices() {
                 if let Some(recent) = devices.first() {
                     app.active_device = Some(DeviceInfo {
@@ -299,6 +357,15 @@ impl RustyPhotosApp {
         }
 
         Ok(app)
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, can_undo: bool, is_error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            can_undo,
+            is_error,
+            created_at: Instant::now(),
+        });
     }
 
     fn trigger_device_discovery(&mut self) {
@@ -381,6 +448,7 @@ impl RustyPhotosApp {
         let Some(device_id) = self.active_device_id().map(ToOwned::to_owned) else {
             self.items.clear();
             self.albums.clear();
+            self.bin_count = 0;
             self.layout_dirty = true;
             return;
         };
@@ -388,6 +456,14 @@ impl RustyPhotosApp {
         if let Ok(albums) = self.db.list_albums(&device_id) {
             self.albums = disambiguate_album_names(albums);
         }
+        self.bin_count = self.db.count_recycle_bin(&device_id).unwrap_or(0);
+
+        let is_bin = matches!(self.view, GalleryView::RecycleBin);
+        let excluded = if matches!(self.view, GalleryView::AllPhotos) {
+            self.settings.excluded_all_photos_albums.clone()
+        } else {
+            Vec::new()
+        };
 
         let filter = MediaFilter {
             kind: match self.view {
@@ -399,6 +475,8 @@ impl RustyPhotosApp {
                 _ => None,
             },
             favorites_only: matches!(self.view, GalleryView::Favorites),
+            only_deleted: is_bin,
+            excluded_album_paths: excluded,
             date_range: self.date_preset.to_range(),
             search: self.search_text.clone(),
         };
@@ -411,7 +489,130 @@ impl RustyPhotosApp {
             self.layout_dirty = true;
             self.selected_ids
                 .retain(|id| self.items.iter().any(|m| m.id == *id));
+            if let Some(f) = self.focused_index {
+                if self.items.is_empty() {
+                    self.focused_index = None;
+                } else if f >= self.items.len() {
+                    self.focused_index = Some(self.items.len() - 1);
+                }
+            }
         }
+    }
+
+    fn move_items_to_recycle_bin(&mut self, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Ok(changed) = self.db.move_to_recycle_bin(&ids, now) {
+            if changed > 0 {
+                if let Some(dev) = self.active_device_id().map(ToOwned::to_owned) {
+                    let _ = self.db.refresh_albums(&dev);
+                }
+                self.undo_stack.push(ids.clone());
+                self.selected_ids.clear();
+                self.viewer = None;
+                self.reload_from_db();
+                self.show_toast(
+                    format!("Moved {changed} item(s) to Recycle Bin."),
+                    true,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn undo_last_delete(&mut self) {
+        let Some(ids) = self.undo_stack.pop() else {
+            // Fallback: if inside Recycle Bin with items, restore selected items or newest item.
+            if matches!(self.view, GalleryView::RecycleBin) && !self.items.is_empty() {
+                let ids: Vec<i64> = if !self.selected_ids.is_empty() {
+                    self.selected_ids.iter().copied().collect()
+                } else {
+                    vec![self.items[0].id]
+                };
+                self.restore_items(&ids);
+            }
+            return;
+        };
+        self.restore_items(&ids);
+    }
+
+    fn restore_items(&mut self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(restored) = self.db.restore_from_recycle_bin(ids) {
+            if let Some(dev) = self.active_device_id().map(ToOwned::to_owned) {
+                let _ = self.db.refresh_albums(&dev);
+            }
+            self.selected_ids.clear();
+            self.reload_from_db();
+            self.show_toast(
+                format!("Restored {restored} item(s) from Recycle Bin."),
+                false,
+                false,
+            );
+        }
+    }
+
+    fn start_permanent_delete(&mut self, targets: Vec<MediaSummary>) {
+        let Some(transport) = self.active_transport.clone() else {
+            self.confirm_permanent_delete = None;
+            self.show_toast(
+                "Connect your phone to permanently delete files from it.",
+                false,
+                true,
+            );
+            return;
+        };
+        self.confirm_permanent_delete = None;
+        self.permanent_delete_busy = true;
+        let tx = self.event_tx.clone();
+        let db = self.db.clone();
+        let cache = self.cache.clone();
+        let device_id = self.active_device_id().map(ToOwned::to_owned);
+        self.rt.spawn(async move {
+            let mut deleted_ids = Vec::new();
+            let mut deleted_hashes = Vec::new();
+            let mut failed = 0usize;
+            let mut first_error = None;
+            for item in targets {
+                let rid = RemoteId(item.remote_id.to_string());
+                match transport.delete_media(&rid).await {
+                    Ok(()) => {
+                        deleted_ids.push(item.id);
+                        deleted_hashes.push(item.hash.to_string());
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(format!("{}: {e}", item.filename));
+                        }
+                    }
+                }
+            }
+            if !deleted_ids.is_empty() {
+                let _ = db.delete_media_ids(&deleted_ids);
+                if let Some(dev) = device_id {
+                    let _ = db.refresh_albums(&dev);
+                }
+                for h in &deleted_hashes {
+                    if let Ok(p) = cache.path_for(h) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+            let _ = tx.send(BackendEvent::PermanentDeleteFinished {
+                deleted_ids,
+                deleted_hashes,
+                failed,
+                first_error,
+            });
+        });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -560,8 +761,50 @@ impl RustyPhotosApp {
                             res.destination.display()
                         )
                     };
-                    self.export_banner = Some((summary, res.failed > 0));
+                    self.show_toast(summary, false, res.failed > 0);
                 }
+                BackendEvent::PermanentDeleteFinished {
+                    deleted_ids,
+                    deleted_hashes,
+                    failed,
+                    first_error,
+                } => {
+                    self.permanent_delete_busy = false;
+                    for h in &deleted_hashes {
+                        self.textures.remove(h);
+                    }
+                    self.undo_stack
+                        .retain(|batch| batch.iter().any(|id| !deleted_ids.contains(id)));
+                    self.selected_ids.clear();
+                    self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
+                    need_db_refresh = true;
+                    if failed > 0 {
+                        self.show_toast(
+                            format!(
+                                "Deleted {} item(s), {failed} failed. {}",
+                                deleted_ids.len(),
+                                first_error.unwrap_or_default()
+                            ),
+                            false,
+                            true,
+                        );
+                    } else {
+                        self.show_toast(
+                            format!(
+                                "Permanently deleted {} item(s) from phone.",
+                                deleted_ids.len()
+                            ),
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(toast) = &self.toast {
+            if toast.created_at.elapsed() > Duration::from_secs(7) {
+                self.toast = None;
             }
         }
 
@@ -569,7 +812,7 @@ impl RustyPhotosApp {
             self.last_grid_refresh = Instant::now();
             self.reload_from_db();
         }
-        if need_repaint || self.export_progress.is_some() {
+        if need_repaint || self.export_progress.is_some() || self.permanent_delete_busy {
             ctx.request_repaint();
         }
     }
@@ -650,10 +893,7 @@ impl RustyPhotosApp {
 
     fn start_export(&mut self) {
         let Some(transport) = self.active_transport.clone() else {
-            self.export_banner = Some((
-                "Connect your phone to export original files.".to_string(),
-                true,
-            ));
+            self.show_toast("Connect your phone to export original files.", false, true);
             return;
         };
         let selected: Vec<MediaSummary> = self
@@ -671,7 +911,6 @@ impl RustyPhotosApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = Some(Arc::clone(&cancel));
-        self.export_banner = None;
         let conflict = self.export_conflict;
         let event_tx = self.event_tx.clone();
         let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
@@ -694,28 +933,72 @@ impl RustyPhotosApp {
     }
 
     fn handle_global_keys(&mut self, ctx: &egui::Context) {
-        if let Some(viewer) = self.viewer.as_mut() {
+        if self.confirm_permanent_delete.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.confirm_permanent_delete = None;
+            }
+            return;
+        }
+
+        // Ctrl+Z undoes the latest move to Recycle Bin (when not typing in a text box).
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
+            self.undo_last_delete();
+            return;
+        }
+
+        if let Some(viewer_idx) = self.viewer.as_ref().map(|v| v.index) {
             let len = self.items.len();
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.viewer = None;
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && viewer.index + 1 < len {
-                let next = viewer.index + 1;
-                self.open_viewer_at(next);
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && viewer_idx + 1 < len {
+                self.open_viewer_at(viewer_idx + 1);
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer.index > 0 {
-                let prev = viewer.index - 1;
-                self.open_viewer_at(prev);
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_idx > 0 {
+                self.open_viewer_at(viewer_idx - 1);
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(Key::Delete)) && viewer_idx < len {
+                let item = self.items[viewer_idx].clone();
+                if matches!(self.view, GalleryView::RecycleBin) {
+                    self.confirm_permanent_delete = Some(vec![item]);
+                } else {
+                    self.move_items_to_recycle_bin(vec![item.id]);
+                }
                 return;
             }
             return;
         }
 
-        // Ignore shortcuts while typing in search box.
         if ctx.wants_keyboard_input() {
             return;
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::Delete))
+            && !matches!(self.view, GalleryView::Albums | GalleryView::Settings)
+        {
+            let target_items: Vec<MediaSummary> = if !self.selected_ids.is_empty() {
+                self.items
+                    .iter()
+                    .filter(|m| self.selected_ids.contains(&m.id))
+                    .cloned()
+                    .collect()
+            } else if let Some(idx) = self.focused_index {
+                self.items.get(idx).cloned().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            if !target_items.is_empty() {
+                if matches!(self.view, GalleryView::RecycleBin) {
+                    self.confirm_permanent_delete = Some(target_items);
+                } else {
+                    let ids = target_items.into_iter().map(|m| m.id).collect();
+                    self.move_items_to_recycle_bin(ids);
+                }
+                return;
+            }
         }
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -727,7 +1010,6 @@ impl RustyPhotosApp {
             }
         }
 
-        // Ctrl + scroll zooms thumbnail tile size cleanly.
         let zoom_delta = ctx.input(|i| {
             if i.modifiers.ctrl {
                 i.raw_scroll_delta.y
@@ -770,13 +1052,13 @@ impl RustyPhotosApp {
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
         egui::SidePanel::left("rp_sidebar")
-            .exact_width(216.0)
+            .exact_width(SIDEBAR_W)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_4 as i8)),
             )
             .show(ctx, |ui| {
                 // Brand title
@@ -785,12 +1067,11 @@ impl RustyPhotosApp {
                     icons::paint(ui.painter(), rect, Icon::Photos, pal.accent);
                     ui.label(
                         RichText::new(EN.app_name)
-                            .size(17.0)
-                            .strong()
+                            .font(Palette::semibold(16.0))
                             .color(pal.text_primary),
                     );
                 });
-                ui.add_space(16.0);
+                ui.add_space(SPACE_4);
 
                 if self.sidebar_row(
                     ui,
@@ -838,45 +1119,68 @@ impl RustyPhotosApp {
                     self.filter_kind = None;
                     self.reload_from_db();
                 }
+                if self.sidebar_row(
+                    ui,
+                    Icon::Trash,
+                    EN.nav_recycle_bin,
+                    matches!(self.view, GalleryView::RecycleBin),
+                    if self.bin_count > 0 {
+                        Some(self.bin_count as usize)
+                    } else {
+                        None
+                    },
+                ) {
+                    self.view = GalleryView::RecycleBin;
+                    self.filter_kind = None;
+                    self.selected_ids.clear();
+                    self.reload_from_db();
+                }
 
                 if !self.albums.is_empty() {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("FOLDERS").size(10.5).color(pal.text_muted));
-                    ui.add_space(4.0);
-                    ScrollArea::vertical()
-                        .id_salt("sidebar_albums")
-                        .max_height(ui.available_height() - 108.0)
-                        .show(ui, |ui| {
-                            let snapshot = self.albums.clone();
-                            for album in snapshot.iter().take(24) {
-                                let active = self.view == GalleryView::Album(album.id);
-                                if self.sidebar_row(
-                                    ui,
-                                    Icon::Folder,
-                                    &album.name,
-                                    active,
-                                    Some(album.item_count as usize),
-                                ) {
-                                    self.view = GalleryView::Album(album.id);
-                                    self.filter_kind = None;
-                                    self.reload_from_db();
-                                }
-                            }
+                    ui.add_space(SPACE_4);
+                    ui.label(
+                        RichText::new("Folders")
+                            .font(Palette::semibold(FONT_CAPTION))
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(SPACE_1);
+                    let footer_reserve = 136.0_f32;
+                    let list_h = (ui.available_height() - footer_reserve).max(0.0);
+                    if list_h >= CONTROL_H {
+                        let slot = Rect::from_min_size(
+                            ui.cursor().min,
+                            vec2(ui.available_width(), list_h),
+                        );
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(slot), |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("sidebar_albums")
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let snapshot = self.albums.clone();
+                                    for album in snapshot.iter().take(30) {
+                                        let active = self.view == GalleryView::Album(album.id);
+                                        if self.sidebar_row(
+                                            ui,
+                                            Icon::Folder,
+                                            &album.name,
+                                            active,
+                                            Some(album.item_count as usize),
+                                        ) {
+                                            self.view = GalleryView::Album(album.id);
+                                            self.filter_kind = None;
+                                            self.reload_from_db();
+                                        }
+                                    }
+                                });
                         });
+                    }
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        icons::paint(ui.painter(), rect, Icon::Shield, pal.success);
-                        ui.label(
-                            RichText::new("Read-only USB")
-                                .size(11.5)
-                                .color(pal.text_secondary),
-                        );
-                    });
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_1);
+                    self.render_sidebar_device_card(ui);
+                    ui.add_space(SPACE_2);
                     if self.sidebar_row(
                         ui,
                         Icon::Settings,
@@ -887,7 +1191,93 @@ impl RustyPhotosApp {
                         self.view = GalleryView::Settings;
                         self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
                     }
-                    ui.separator();
+                    ui.add_space(SPACE_1);
+                    let line_y = ui.cursor().top();
+                    let line_rect = Rect::from_min_size(
+                        pos2(ui.max_rect().left(), line_y),
+                        vec2(ui.available_width(), 1.0),
+                    );
+                    ui.painter().rect_filled(line_rect, 0.0, pal.border);
+                    ui.add_space(SPACE_2);
+                });
+            });
+    }
+
+    fn render_sidebar_device_card(&self, ui: &mut Ui) {
+        let pal = self.palette;
+        let (title, sub, icon, color) = match &self.device_state {
+            DeviceState::Disconnected => (
+                "No phone".to_string(),
+                "Connect over USB".to_string(),
+                Icon::Usb,
+                pal.text_muted,
+            ),
+            DeviceState::Connecting => (
+                "Connecting...".to_string(),
+                "Checking USB".to_string(),
+                Icon::Usb,
+                pal.warning,
+            ),
+            DeviceState::Locked => (
+                "Phone locked".to_string(),
+                "Unlock screen".to_string(),
+                Icon::Lock,
+                pal.warning,
+            ),
+            DeviceState::NotTrusted => (
+                "Trust required".to_string(),
+                "Tap Allow on phone".to_string(),
+                Icon::Lock,
+                pal.warning,
+            ),
+            DeviceState::Ready => {
+                let name = self
+                    .active_device
+                    .as_ref()
+                    .map(|d| truncate_label(&d.name, 20))
+                    .unwrap_or_else(|| "Phone".to_string());
+                (name, "Connected".to_string(), Icon::Shield, pal.success)
+            }
+            DeviceState::Indexing {
+                found,
+                thumbs_ready,
+            } => (
+                format!("Indexing {found}"),
+                format!("{thumbs_ready} previews ready"),
+                Icon::Refresh,
+                pal.accent,
+            ),
+            DeviceState::Error(_) => (
+                "Device error".to_string(),
+                "Check USB cable".to_string(),
+                Icon::Warning,
+                pal.destructive,
+            ),
+        };
+
+        egui::Frame::NONE
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+            .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(ICON_SIZE, ICON_SIZE), Sense::hover());
+                    icons::paint(ui.painter(), r, icon, color);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                        ui.label(
+                            RichText::new(title)
+                                .font(Palette::semibold(FONT_SECONDARY))
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(sub)
+                                .font(Palette::regular(FONT_CAPTION))
+                                .color(pal.text_muted),
+                        );
+                    });
                 });
             });
     }
@@ -901,245 +1291,440 @@ impl RustyPhotosApp {
         count: Option<usize>,
     ) -> bool {
         let pal = self.palette;
-        let desired = vec2(ui.available_width(), 30.0);
+        let desired = vec2(ui.available_width(), CONTROL_H);
         let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
         let bg = if active {
-            pal.bg_selected
+            pal.accent_soft
+        } else if resp.is_pointer_button_down_on() {
+            pal.surface_active
         } else if resp.hovered() {
-            pal.bg_hover
+            pal.surface_hover
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL as u8), bg);
         if active {
             ui.painter().rect_stroke(
                 rect,
-                CornerRadius::same(6),
+                CornerRadius::same(RADIUS_CONTROL as u8),
                 Stroke::new(1.0_f32, pal.accent),
                 egui::StrokeKind::Inside,
             );
+        } else if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(RADIUS_CONTROL as u8),
+                Stroke::new(FOCUS_RING_W, pal.accent),
+                egui::StrokeKind::Outside,
+            );
         }
-        let icon_rect =
-            Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(15.0, 15.0));
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + SPACE_3 + 4.0, rect.center().y),
+            vec2(ICON_SIZE, ICON_SIZE),
+        );
         let fg = if active {
+            pal.accent
+        } else if resp.hovered() {
             pal.text_primary
         } else {
             pal.text_secondary
         };
+        let text_color = if active { pal.text_primary } else { fg };
         icons::paint(ui.painter(), icon_rect, icon, fg);
         ui.painter().text(
-            pos2(rect.left() + 30.0, rect.center().y),
+            pos2(rect.left() + 34.0, rect.center().y),
             Align2::LEFT_CENTER,
-            truncate_label(label, 18),
-            FontId::proportional(13.0),
-            fg,
+            truncate_label(label, 17),
+            if active {
+                Palette::semibold(FONT_BODY)
+            } else {
+                Palette::regular(FONT_BODY)
+            },
+            text_color,
         );
         if let Some(n) = count {
             ui.painter().text(
-                pos2(rect.right() - 8.0, rect.center().y),
+                pos2(rect.right() - SPACE_2, rect.center().y),
                 Align2::RIGHT_CENTER,
                 n.to_string(),
-                FontId::proportional(11.0),
+                Palette::regular(FONT_CAPTION),
                 pal.text_muted,
             );
         }
         resp.clicked()
     }
 
-    fn render_topbar(&mut self, ctx: &egui::Context) {
+    /// Single 48 px Fluent toolbar row:
+    /// Left: SegmentedControl (`All` / `Photos` / `Videos`).
+    /// Center: SearchBox (grows up to 280 px).
+    /// Right: Date dropdown, Sort dropdown, SizeSlider (no text label), Rescan icon button.
+    fn render_toolbar(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
-        egui::TopBottomPanel::top("rp_topbar")
+        egui::TopBottomPanel::top("rp_toolbar")
+            .exact_height(TOOLBAR_H)
             .frame(
                 egui::Frame::NONE
-                    .fill(pal.bg_surface)
+                    .fill(pal.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Device status pill
-                    let (status_text, status_color, icon) = match &self.device_state {
-                        DeviceState::Disconnected => (EN.state_disconnected.to_string(), pal.text_muted, Icon::Usb),
-                        DeviceState::Connecting => (EN.state_connecting.to_string(), pal.warning, Icon::Usb),
-                        DeviceState::Locked => (EN.state_locked.to_string(), pal.warning, Icon::Lock),
-                        DeviceState::NotTrusted => (EN.state_not_trusted.to_string(), pal.warning, Icon::Lock),
-                        DeviceState::Ready => {
-                            let name = self.active_device.as_ref().map(|d| d.name.as_str()).unwrap_or("Phone");
-                            (format!("{name} | {}", EN.state_ready), pal.success, Icon::Shield)
-                        }
-                        DeviceState::Indexing { found, thumbs_ready } => (
-                            format!("Indexing {found} found, {thumbs_ready} thumbs"),
-                            pal.accent,
-                            Icon::Refresh,
-                        ),
-                        DeviceState::Error(_) => (EN.state_error.to_string(), pal.destructive, Icon::Warning),
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+
+                    // Left: SegmentedControl (All / Photos / Videos)
+                    let seg_idx = match self.filter_kind {
+                        None => 0,
+                        Some(MediaKind::Photo) => 1,
+                        Some(MediaKind::Video) => 2,
                     };
-
-                    egui::Frame::NONE
-                        .fill(pal.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                                icons::paint(ui.painter(), r, icon, status_color);
-                                ui.label(RichText::new(status_text).size(12.0).color(pal.text_primary));
-                            });
-                        });
-
-                    if ui.button(EN.action_rescan).clicked() {
-                        if let (Some(info), Some(tr)) = (self.active_device.clone(), self.active_transport.clone()) {
-                            self.start_index_scan(info, tr);
-                        } else {
-                            self.trigger_device_discovery();
+                    if let Some(next_idx) = segmented_control(
+                        ui,
+                        pal,
+                        "media_kind",
+                        &["All", "Photos", "Videos"],
+                        seg_idx,
+                    ) {
+                        self.filter_kind = match next_idx {
+                            1 => Some(MediaKind::Photo),
+                            2 => Some(MediaKind::Video),
+                            _ => None,
+                        };
+                        if matches!(self.view, GalleryView::AllVideos) && next_idx != 2 {
+                            self.view = GalleryView::AllPhotos;
                         }
+                        self.reload_from_db();
                     }
 
+                    // Compute exact space so toolbar controls never overlap at 100% or 150% scaling.
+                    let avail = ui.available_width();
+                    let show_slider = avail >= 560.0;
+                    let right_controls_w = if show_slider { 440.0 } else { 300.0 };
+                    let search_w = (avail - right_controls_w - SPACE_2 * 2.0).clamp(96.0, 260.0);
+                    if avail >= 390.0
+                        && search_box(ui, pal, &mut self.search_text, EN.label_search, search_w)
+                    {
+                        self.reload_from_db();
+                    }
+
+                    // Right cluster aligned on the exact same 32 px midline
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Thumbnail size slider
-                        let mut size = self.settings.thumb_size_px;
-                        if ui
-                            .add(egui::Slider::new(&mut size, 84.0..=280.0).show_value(false))
-                            .changed()
+                        ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+
+                        if icon_button(
+                            ui,
+                            pal,
+                            "rescan_btn",
+                            Icon::Refresh,
+                            "Rescan connected phone",
+                            true,
+                        )
+                        .clicked()
                         {
-                            self.settings.thumb_size_px = size;
+                            if let (Some(info), Some(tr)) =
+                                (self.active_device.clone(), self.active_transport.clone())
+                            {
+                                self.start_index_scan(info, tr);
+                            } else {
+                                self.trigger_device_discovery();
+                            }
+                        }
+
+                        if show_slider
+                            && size_slider(ui, pal, &mut self.settings.thumb_size_px, 84.0, 280.0)
+                        {
                             self.layout_dirty = true;
                         }
-                        ui.label(RichText::new("Size").size(11.5).color(pal.text_muted));
 
-                        // Sort button
-                        let sort_label = match self.settings.sort_order {
-                            SortOrder::NewestFirst => EN.label_newest,
-                            SortOrder::OldestFirst => EN.label_oldest,
+                        let sort_idx = match self.settings.sort_order {
+                            SortOrder::NewestFirst => 0,
+                            SortOrder::OldestFirst => 1,
                         };
-                        if ui.button(sort_label).clicked() {
-                            self.settings.sort_order = match self.settings.sort_order {
-                                SortOrder::NewestFirst => SortOrder::OldestFirst,
-                                SortOrder::OldestFirst => SortOrder::NewestFirst,
+                        if let Some(next_sort) = dropdown_button(
+                            ui,
+                            pal,
+                            "sort_order",
+                            Some(Icon::ArrowUpDown),
+                            &[EN.label_newest, EN.label_oldest],
+                            sort_idx,
+                        ) {
+                            self.settings.sort_order = if next_sort == 0 {
+                                SortOrder::NewestFirst
+                            } else {
+                                SortOrder::OldestFirst
                             };
                             self.persist_settings();
                             self.reload_from_db();
                         }
 
-                        // Custom date range menu (never native select)
-                        egui::menu::menu_button(ui, self.date_preset.label(), |ui| {
-                            for preset in [
-                                DatePreset::All,
-                                DatePreset::Last7Days,
-                                DatePreset::Last30Days,
-                                DatePreset::LastYear,
-                            ] {
-                                if ui
-                                    .selectable_label(self.date_preset == preset, preset.label())
-                                    .clicked()
-                                {
-                                    self.date_preset = preset;
-                                    self.reload_from_db();
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-
-                        // Search box
-                        let search_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_text)
-                                .desired_width(180.0)
-                                .hint_text(EN.label_search),
-                        );
-                        if search_resp.changed() {
+                        let date_labels: [&str; 4] = [
+                            DatePreset::All.label(),
+                            DatePreset::Last7Days.label(),
+                            DatePreset::Last30Days.label(),
+                            DatePreset::LastYear.label(),
+                        ];
+                        let date_idx = DatePreset::ALL
+                            .iter()
+                            .position(|p| *p == self.date_preset)
+                            .unwrap_or(0);
+                        if let Some(next_date) = dropdown_button(
+                            ui,
+                            pal,
+                            "date_preset",
+                            Some(Icon::Calendar),
+                            &date_labels,
+                            date_idx,
+                        ) {
+                            self.date_preset = DatePreset::ALL[next_date];
                             self.reload_from_db();
                         }
                     });
                 });
+            });
+    }
 
-                // Export / multi-select action strip
-                if !self.selected_ids.is_empty() || self.export_progress.is_some() || self.export_banner.is_some() {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if let Some(prog) = self.export_progress.clone() {
+    fn render_context_bars(&mut self, ui: &mut Ui) {
+        let pal = self.palette;
+
+        // Selection / Recycle Bin / Export contextual action bar
+        let is_bin = matches!(self.view, GalleryView::RecycleBin);
+        let show_selection = !self.selected_ids.is_empty();
+        let show_export = self.export_progress.is_some();
+        let show_toast = self.toast.is_some();
+        let show_indexing = matches!(self.device_state, DeviceState::Indexing { .. })
+            && self.last_progress.is_some();
+
+        if show_export {
+            if let Some(prog) = self.export_progress.clone() {
+                egui::Frame::NONE
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let frac = if prog.total == 0 {
                                 0.0
                             } else {
                                 prog.completed as f32 / prog.total as f32
                             };
-                            ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!(
-                                "Saving {}/{} ({})",
-                                prog.completed,
-                                prog.total,
-                                format_bytes(prog.bytes_copied)
-                            )));
-                            if ui.button(EN.action_cancel).clicked() {
-                                if let Some(cancel) = self.export_cancel.as_ref() {
-                                    cancel.store(true, Ordering::Relaxed);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(240.0)
+                                    .fill(pal.accent)
+                                    .text(format!(
+                                        "Saving {}/{} ({})",
+                                        prog.completed,
+                                        prog.total,
+                                        format_bytes(prog.bytes_copied)
+                                    )),
+                            );
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_cancel,
+                                None,
+                                ButtonVariant::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                if let Some(c) = self.export_cancel.as_ref() {
+                                    c.store(true, Ordering::Relaxed);
                                 }
                             }
-                        } else if !self.selected_ids.is_empty() {
-                            ui.label(
-                                RichText::new(format!("{} selected", self.selected_ids.len()))
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
-                            egui::menu::menu_button(
+                        });
+                    });
+                ui.add_space(SPACE_2);
+            }
+        } else if show_selection {
+            egui::Frame::NONE
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                        ui.label(
+                            RichText::new(format!("{} selected", self.selected_ids.len()))
+                                .font(Palette::semibold(FONT_BODY))
+                                .color(pal.text_primary),
+                        );
+
+                        if is_bin {
+                            if action_button(
                                 ui,
-                                match self.export_conflict {
-                                    ExportConflict::Skip => "If exists: Skip",
-                                    ExportConflict::Rename => "If exists: Rename",
-                                    ExportConflict::Overwrite => "If exists: Overwrite",
-                                },
-                                |ui| {
-                                    for (c, lbl) in [
-                                        (ExportConflict::Rename, "Rename"),
-                                        (ExportConflict::Skip, "Skip"),
-                                        (ExportConflict::Overwrite, "Overwrite"),
-                                    ] {
-                                        if ui.selectable_label(self.export_conflict == c, lbl).clicked() {
-                                            self.export_conflict = c;
-                                            ui.close_menu();
-                                        }
-                                    }
-                                },
-                            );
-                            let (dl_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            icons::paint(ui.painter(), dl_r, Icon::Download, pal.accent);
-                            let btn = egui::Button::new(
-                                RichText::new(EN.action_export).color(pal.accent_text),
+                                pal,
+                                EN.action_restore,
+                                Some(Icon::Undo),
+                                ButtonVariant::Primary,
+                                true,
                             )
-                            .fill(pal.accent);
-                            if ui.add(btn).clicked() {
+                            .clicked()
+                            {
+                                let ids: Vec<i64> = self.selected_ids.iter().copied().collect();
+                                self.restore_items(&ids);
+                            }
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_delete_forever,
+                                Some(Icon::Trash),
+                                ButtonVariant::Destructive,
+                                !self.permanent_delete_busy,
+                            )
+                            .clicked()
+                            {
+                                let targets = self
+                                    .items
+                                    .iter()
+                                    .filter(|m| self.selected_ids.contains(&m.id))
+                                    .cloned()
+                                    .collect();
+                                self.confirm_permanent_delete = Some(targets);
+                            }
+                        } else {
+                            let conflict_idx = match self.export_conflict {
+                                ExportConflict::Rename => 0,
+                                ExportConflict::Skip => 1,
+                                ExportConflict::Overwrite => 2,
+                            };
+                            if let Some(next_c) = dropdown_button(
+                                ui,
+                                pal,
+                                "export_conflict",
+                                None,
+                                &[
+                                    "If exists: Rename",
+                                    "If exists: Skip",
+                                    "If exists: Overwrite",
+                                ],
+                                conflict_idx,
+                            ) {
+                                self.export_conflict = match next_c {
+                                    1 => ExportConflict::Skip,
+                                    2 => ExportConflict::Overwrite,
+                                    _ => ExportConflict::Rename,
+                                };
+                            }
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_export,
+                                Some(Icon::Download),
+                                ButtonVariant::Primary,
+                                true,
+                            )
+                            .clicked()
+                            {
                                 self.start_export();
                             }
-                            if ui.button("Clear selection").clicked() {
-                                self.selected_ids.clear();
-                            }
-                        } else if let Some((msg, is_err)) = self.export_banner.clone() {
-                            let color = if is_err { pal.destructive } else { pal.success };
-                            ui.label(RichText::new(msg).color(color));
-                            if ui.button("Dismiss").clicked() {
-                                self.export_banner = None;
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_delete,
+                                Some(Icon::Trash),
+                                ButtonVariant::Destructive,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                let ids: Vec<i64> = self.selected_ids.iter().copied().collect();
+                                self.move_items_to_recycle_bin(ids);
                             }
                         }
-                    });
-                }
 
-                // Indexing progress bar (non-blocking: gallery remains usable underneath)
-                if let DeviceState::Indexing { .. } = self.device_state {
-                    if let Some(p) = &self.last_progress {
-                        ui.add_space(6.0);
+                        if action_button(
+                            ui,
+                            pal,
+                            "Clear",
+                            Some(Icon::Close),
+                            ButtonVariant::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.selected_ids.clear();
+                        }
+                    });
+                });
+            ui.add_space(SPACE_2);
+        }
+
+        if show_toast {
+            if let Some(toast) = self.toast.clone() {
+                egui::Frame::NONE
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if toast.is_error {
+                            pal.destructive
+                        } else {
+                            pal.border_strong
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&toast.message)
+                                    .font(Palette::regular(FONT_BODY))
+                                    .color(if toast.is_error {
+                                        pal.destructive
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                            );
+                            if toast.can_undo
+                                && action_button(
+                                    ui,
+                                    pal,
+                                    EN.action_undo,
+                                    Some(Icon::Undo),
+                                    ButtonVariant::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                self.undo_last_delete();
+                            }
+                            if icon_button(ui, pal, "dismiss_toast", Icon::Close, "Dismiss", true)
+                                .clicked()
+                            {
+                                self.toast = None;
+                            }
+                        });
+                    });
+                ui.add_space(SPACE_2);
+            }
+        }
+
+        if show_indexing {
+            if let Some(p) = &self.last_progress {
+                egui::Frame::NONE
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
                                 RichText::new(format!(
-                                    "Scanning device: {} found ({} new, {} albums, {:.0} items/s). You can browse while indexing continues.",
+                                    "Scanning device: {} found ({} new, {} albums, {:.0} items/s)",
                                     p.found, p.added, p.albums, p.items_per_sec
                                 ))
-                                .size(11.5)
+                                .font(Palette::regular(FONT_SECONDARY))
                                 .color(pal.text_secondary),
                             );
                         });
-                    }
-                }
-            });
+                    });
+                ui.add_space(SPACE_2);
+            }
+        }
     }
 
     fn render_albums_view(&mut self, ui: &mut Ui) {
@@ -1149,35 +1734,37 @@ impl RustyPhotosApp {
             return;
         }
         ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
             ui.label(
                 RichText::new("Albums & folders")
-                    .size(26.0)
-                    .strong()
+                    .font(Palette::semibold(FONT_TITLE))
                     .color(pal.text_primary),
             );
-            ui.add_space(12.0);
-            let card_w = 196.0;
-            let gap = 14.0;
-            let avail_w = ui.available_width().max(card_w);
-            let cols = (((avail_w + gap) / (card_w + gap)).floor() as usize).max(1);
+            ui.add_space(SPACE_3);
+            let gap = SPACE_3;
+            let avail_w = ui.available_width().max(ALBUM_CARD_W);
+            let cols = (((avail_w + gap) / (ALBUM_CARD_W + gap)).floor() as usize).max(1);
             let albums = self.albums.clone();
 
             egui::Grid::new("albums_grid")
                 .spacing(vec2(gap, gap))
                 .show(ui, |ui| {
                     for (i, album) in albums.iter().enumerate() {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(card_w, card_w + 46.0), Sense::click());
-                        let bg = if resp.hovered() {
-                            pal.bg_hover
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ALBUM_CARD_W, ALBUM_CARD_W + 40.0),
+                            Sense::click(),
+                        );
+                        let bg = if resp.is_pointer_button_down_on() {
+                            pal.surface_active
+                        } else if resp.hovered() {
+                            pal.surface_hover
                         } else {
-                            pal.bg_surface
+                            pal.surface
                         };
-                        ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(RADIUS_CARD as u8), bg);
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(10),
+                            CornerRadius::same(RADIUS_CARD as u8),
                             Stroke::new(
                                 1.0_f32,
                                 if resp.hovered() {
@@ -1188,11 +1775,24 @@ impl RustyPhotosApp {
                             ),
                             egui::StrokeKind::Inside,
                         );
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect.expand(1.0),
+                                CornerRadius::same((RADIUS_CARD + 1.0) as u8),
+                                Stroke::new(FOCUS_RING_W, pal.accent),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
 
-                        let img_rect =
-                            Rect::from_min_size(rect.min, vec2(card_w, card_w - 18.0)).shrink(6.0);
-                        ui.painter()
-                            .rect_filled(img_rect, CornerRadius::same(6), pal.placeholder);
+                        let img_rect = Rect::from_min_size(
+                            rect.min + vec2(SPACE_2, SPACE_2),
+                            vec2(ALBUM_CARD_W - SPACE_2 * 2.0, ALBUM_CARD_W - 28.0),
+                        );
+                        ui.painter().rect_filled(
+                            img_rect,
+                            CornerRadius::same(RADIUS_THUMB as u8),
+                            pal.placeholder,
+                        );
 
                         if let Some(hash) = &album.cover_hash {
                             if let Some((tex, tick)) = self.textures.get_mut(hash) {
@@ -1203,30 +1803,38 @@ impl RustyPhotosApp {
                                     img_rect,
                                     tex.id(),
                                     tex.size_vec2(),
-                                    6.0,
                                 );
                             } else if let Some(cover_id) = album.cover_media_id {
                                 if let Some(m) = self.items.iter().find(|x| x.id == cover_id) {
                                     self.request_thumbnail(m, ThumbPriority::Visible);
                                 }
                                 let icon_r =
-                                    Rect::from_center_size(img_rect.center(), vec2(32.0, 32.0));
+                                    Rect::from_center_size(img_rect.center(), vec2(28.0, 28.0));
                                 icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text_muted);
                             }
                         }
 
+                        let hidden_in_all = self
+                            .settings
+                            .excluded_all_photos_albums
+                            .contains(&album.path);
                         ui.painter().text(
-                            pos2(rect.left() + 12.0, img_rect.bottom() + 18.0),
+                            pos2(rect.left() + SPACE_3, img_rect.bottom() + 18.0),
                             Align2::LEFT_CENTER,
                             truncate_label(&album.name, 20),
-                            FontId::proportional(14.0),
+                            Palette::semibold(FONT_BODY),
                             pal.text_primary,
                         );
+                        let subtitle = if hidden_in_all {
+                            format!("{} items (hidden in All)", album.item_count)
+                        } else {
+                            format!("{} items", album.item_count)
+                        };
                         ui.painter().text(
-                            pos2(rect.left() + 12.0, img_rect.bottom() + 38.0),
+                            pos2(rect.left() + SPACE_3, img_rect.bottom() + 36.0),
                             Align2::LEFT_CENTER,
-                            format!("{} items", album.item_count),
-                            FontId::proportional(11.5),
+                            subtitle,
+                            Palette::regular(FONT_CAPTION),
                             pal.text_secondary,
                         );
 
@@ -1245,16 +1853,14 @@ impl RustyPhotosApp {
 
     fn render_gallery_grid(&mut self, ui: &mut Ui) {
         let pal = self.palette;
-        if self.items.is_empty() {
-            self.render_empty_state(ui);
-            return;
-        }
+        let is_bin = matches!(self.view, GalleryView::RecycleBin);
 
-        // Heading & quick counts
+        // Header line (single clean row with heading + item count + optional Recycle Bin actions)
         let title = match self.view {
             GalleryView::AllPhotos => EN.nav_all_photos.to_string(),
             GalleryView::AllVideos => EN.nav_all_videos.to_string(),
             GalleryView::Favorites => EN.nav_favorites.to_string(),
+            GalleryView::RecycleBin => EN.nav_recycle_bin.to_string(),
             GalleryView::Album(id) => self
                 .albums
                 .iter()
@@ -1267,35 +1873,73 @@ impl RustyPhotosApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
-                    .size(26.0)
-                    .strong()
+                    .font(Palette::semibold(FONT_TITLE))
                     .color(pal.text_primary),
             );
-            ui.add_space(8.0);
+            ui.add_space(SPACE_2);
             ui.label(
                 RichText::new(format!("{} items", self.items.len()))
-                    .size(13.0)
+                    .font(Palette::regular(FONT_SECONDARY))
                     .color(pal.text_muted),
             );
-            if matches!(self.view, GalleryView::AllPhotos | GalleryView::Album(_)) {
+            if matches!(self.view, GalleryView::AllPhotos)
+                && !self.settings.excluded_all_photos_albums.is_empty()
+            {
+                ui.add_space(SPACE_2);
+                ui.label(
+                    RichText::new(format!(
+                        "{} folder(s) hidden",
+                        self.settings.excluded_all_photos_albums.len()
+                    ))
+                    .font(Palette::regular(FONT_CAPTION))
+                    .color(pal.accent),
+                );
+            }
+            if is_bin {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (kind, lbl) in [
-                        (Some(MediaKind::Video), "Videos"),
-                        (Some(MediaKind::Photo), "Photos"),
-                        (None, "All"),
-                    ] {
-                        let active = self.filter_kind == kind;
-                        if ui.selectable_label(active, lbl).clicked() {
-                            self.filter_kind = kind;
-                            self.reload_from_db();
-                        }
+                    if action_button(
+                        ui,
+                        pal,
+                        EN.action_empty_bin,
+                        Some(Icon::Trash),
+                        ButtonVariant::Destructive,
+                        !self.items.is_empty() && !self.permanent_delete_busy,
+                    )
+                    .clicked()
+                    {
+                        self.confirm_permanent_delete = Some(self.items.clone());
+                    }
+                    if action_button(
+                        ui,
+                        pal,
+                        EN.action_undo,
+                        Some(Icon::Undo),
+                        ButtonVariant::Secondary,
+                        !self.undo_stack.is_empty() || !self.items.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.undo_last_delete();
                     }
                 });
             }
         });
-        ui.add_space(8.0);
 
-        let avail_w = (ui.available_width() - 14.0).max(160.0);
+        if is_bin {
+            ui.label(
+                RichText::new(EN.hint_recycle_bin_note)
+                    .font(Palette::regular(FONT_SECONDARY))
+                    .color(pal.text_secondary),
+            );
+        }
+        ui.add_space(SPACE_2);
+
+        if self.items.is_empty() {
+            self.render_empty_state(ui);
+            return;
+        }
+
+        let avail_w = (ui.available_width() - SPACE_3).max(160.0);
         if self.layout_dirty
             || (avail_w - self.grid_layout.cached_width).abs() > 2.0
             || self.grid_layout.cached_count != self.items.len()
@@ -1305,7 +1949,7 @@ impl RustyPhotosApp {
             self.layout_dirty = false;
         }
 
-        let mut clicked_action: Option<(usize, bool, bool, bool)> = None;
+        let mut clicked_action: Option<(usize, bool, bool)> = None;
         let mut to_enqueue: Vec<(MediaSummary, ThumbPriority)> = Vec::new();
         let mut tile_rects: Vec<(usize, Rect)> = Vec::new();
 
@@ -1319,7 +1963,6 @@ impl RustyPhotosApp {
                 );
                 let origin = origin_rect.min;
 
-                // Track marquee drag selection in gallery coordinate space.
                 if bg_resp.drag_started() {
                     if let Some(pos) = bg_resp.interact_pointer_pos() {
                         self.drag_select.active = true;
@@ -1341,20 +1984,16 @@ impl RustyPhotosApp {
                     let row = &self.grid_layout.rows[row_idx];
                     match row {
                         LayoutRow::Header {
-                            label,
-                            count,
-                            y,
-                            height,
+                            label, count, y, ..
                         } => {
                             let y_pos = origin.y + *y;
                             ui.painter().text(
-                                pos2(origin.x + 2.0, y_pos + HEADER_HEIGHT * 0.56),
+                                pos2(origin.x, y_pos + SECTION_HEADER_H * 0.56),
                                 Align2::LEFT_CENTER,
                                 format!("{label}  ({count})"),
-                                FontId::proportional(14.5),
+                                Palette::semibold(FONT_SECTION),
                                 pal.text_primary,
                             );
-                            let _ = height;
                         }
                         LayoutRow::Items { range, y, .. } => {
                             let is_margin = *y + tile_sz < viewport.top() || *y > viewport.bottom();
@@ -1372,19 +2011,17 @@ impl RustyPhotosApp {
                                     Rect::from_min_size(pos2(tx, ty), vec2(tile_sz, tile_sz));
                                 tile_rects.push((item_idx, rect));
 
-                                let id = Id::new(("tile", item.id));
-                                let resp = ui.interact(rect, id, Sense::click());
+                                let resp =
+                                    ui.interact(rect, Id::new(("tile", item.id)), Sense::click());
                                 let is_sel = self.selected_ids.contains(&item.id);
                                 let is_focus = self.focused_index == Some(item_idx);
 
-                                // Placeholder background
                                 ui.painter().rect_filled(
                                     rect,
-                                    CornerRadius::same(4),
+                                    CornerRadius::same(RADIUS_THUMB as u8),
                                     pal.placeholder,
                                 );
 
-                                // Thumbnail texture or queue request
                                 if let Some((tex, tick)) = self.textures.get_mut(item.hash.as_ref())
                                 {
                                     self.tex_clock = self.tex_clock.saturating_add(1);
@@ -1394,7 +2031,6 @@ impl RustyPhotosApp {
                                         rect,
                                         tex.id(),
                                         tex.size_vec2(),
-                                        4.0,
                                     );
                                 } else {
                                     to_enqueue.push((item.clone(), prio));
@@ -1402,17 +2038,14 @@ impl RustyPhotosApp {
                                         MediaKind::Photo => Icon::Photos,
                                         MediaKind::Video => Icon::Video,
                                     };
+                                    let icon_sz = (tile_sz * 0.22).clamp(16.0, 26.0);
                                     let icon_r = Rect::from_center_size(
                                         rect.center(),
-                                        vec2(
-                                            (tile_sz * 0.24).clamp(16.0, 28.0),
-                                            (tile_sz * 0.24).clamp(16.0, 28.0),
-                                        ),
+                                        vec2(icon_sz, icon_sz),
                                     );
                                     icons::paint(ui.painter(), icon_r, icon, pal.text_muted);
                                 }
 
-                                // Video poster duration badge
                                 if item.kind == MediaKind::Video {
                                     let badge_text = if item.duration_ms > 0 {
                                         format_duration(item.duration_ms)
@@ -1421,38 +2054,37 @@ impl RustyPhotosApp {
                                     };
                                     let badge_rect = Rect::from_min_size(
                                         pos2(rect.right() - 56.0, rect.bottom() - 22.0),
-                                        vec2(51.0, 17.0),
+                                        vec2(52.0, 18.0),
                                     );
                                     ui.painter().rect_filled(
                                         badge_rect,
-                                        CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(12, 14, 18, 195),
+                                        CornerRadius::same(RADIUS_THUMB as u8),
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 200),
                                     );
                                     let play_r = Rect::from_center_size(
                                         pos2(badge_rect.left() + 9.0, badge_rect.center().y),
-                                        vec2(9.0, 9.0),
+                                        vec2(10.0, 10.0),
                                     );
                                     icons::paint(ui.painter(), play_r, Icon::Play, Color32::WHITE);
                                     ui.painter().text(
-                                        pos2(badge_rect.right() - 4.0, badge_rect.center().y),
+                                        pos2(badge_rect.right() - 5.0, badge_rect.center().y),
                                         Align2::RIGHT_CENTER,
                                         badge_text,
-                                        FontId::proportional(10.0),
+                                        Palette::semibold(FONT_CAPTION),
                                         Color32::WHITE,
                                     );
                                 }
 
-                                // Selection or focus frame
                                 if is_sel {
                                     ui.painter().rect_filled(
                                         rect,
-                                        CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(79, 142, 247, 46),
+                                        CornerRadius::same(RADIUS_THUMB as u8),
+                                        pal.accent_soft,
                                     );
                                     ui.painter().rect_stroke(
                                         rect,
-                                        CornerRadius::same(4),
-                                        Stroke::new(2.0_f32, pal.accent),
+                                        CornerRadius::same(RADIUS_THUMB as u8),
+                                        Stroke::new(FOCUS_RING_W, pal.accent),
                                         egui::StrokeKind::Inside,
                                     );
                                     let chk = Rect::from_center_size(
@@ -1462,20 +2094,20 @@ impl RustyPhotosApp {
                                     ui.painter().circle_filled(chk.center(), 9.0, pal.accent);
                                     icons::paint(
                                         ui.painter(),
-                                        chk.shrink(3.0),
+                                        chk.shrink(3.5),
                                         Icon::Check,
                                         pal.accent_text,
                                     );
                                 } else if is_focus || resp.hovered() {
                                     ui.painter().rect_stroke(
                                         rect,
-                                        CornerRadius::same(4),
+                                        CornerRadius::same(RADIUS_THUMB as u8),
                                         Stroke::new(
-                                            if is_focus { 2.0_f32 } else { 1.0_f32 },
+                                            if is_focus { FOCUS_RING_W } else { 1.0_f32 },
                                             if is_focus {
                                                 pal.accent
                                             } else {
-                                                pal.text_secondary
+                                                pal.border_strong
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -1484,30 +2116,24 @@ impl RustyPhotosApp {
 
                                 if resp.clicked() {
                                     let mods = ui.input(|i| i.modifiers);
-                                    clicked_action = Some((
-                                        item_idx,
-                                        mods.ctrl,
-                                        mods.shift,
-                                        resp.double_clicked(),
-                                    ));
+                                    clicked_action = Some((item_idx, mods.ctrl, mods.shift));
                                 }
                             }
                         }
                     }
                 }
 
-                // Draw drag-select marquee box
                 if self.drag_select.active {
                     let marquee =
                         Rect::from_two_pos(self.drag_select.origin, self.drag_select.current);
                     ui.painter().rect_filled(
                         marquee,
-                        CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(79, 142, 247, 36),
+                        CornerRadius::same(RADIUS_THUMB as u8),
+                        pal.accent_soft,
                     );
                     ui.painter().rect_stroke(
                         marquee,
-                        CornerRadius::same(2),
+                        CornerRadius::same(RADIUS_THUMB as u8),
                         Stroke::new(1.0_f32, pal.accent),
                         egui::StrokeKind::Inside,
                     );
@@ -1526,7 +2152,7 @@ impl RustyPhotosApp {
             self.request_thumbnail(&item, prio);
         }
 
-        if let Some((idx, ctrl, shift, _dbl)) = clicked_action {
+        if let Some((idx, ctrl, shift)) = clicked_action {
             let id = self.items[idx].id;
             self.focused_index = Some(idx);
             if shift {
@@ -1556,63 +2182,87 @@ impl RustyPhotosApp {
         let pal = self.palette;
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
-                let (icon, heading, body) = match &self.device_state {
-                    DeviceState::Locked => (Icon::Lock, EN.state_locked, EN.hint_unlock),
-                    DeviceState::NotTrusted => {
-                        (Icon::Lock, EN.state_not_trusted, EN.hint_iphone_trust)
-                    }
-                    DeviceState::Error(_) => {
-                        (Icon::Warning, EN.state_error, self.status_note.as_str())
-                    }
-                    _ if !self.search_text.is_empty() => (
-                        Icon::Search,
-                        "No matching items",
-                        "Try clearing your search or changing the active date filter.",
-                    ),
-                    _ => (Icon::Usb, EN.state_disconnected, EN.hint_android_usb),
-                };
+                ui.add_space(SPACE_6 * 2.0);
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                let (icon, heading, body, show_connect) =
+                    if matches!(self.view, GalleryView::RecycleBin) {
+                        (
+                            Icon::Trash,
+                            "Recycle Bin is empty",
+                            EN.hint_recycle_bin_empty,
+                            false,
+                        )
+                    } else {
+                        match &self.device_state {
+                            DeviceState::Locked => {
+                                (Icon::Lock, EN.state_locked, EN.hint_unlock, true)
+                            }
+                            DeviceState::NotTrusted => {
+                                (Icon::Lock, EN.state_not_trusted, EN.hint_iphone_trust, true)
+                            }
+                            DeviceState::Error(_) => (
+                                Icon::Warning,
+                                EN.state_error,
+                                self.status_note.as_str(),
+                                true,
+                            ),
+                            _ if !self.search_text.is_empty() => (
+                                Icon::Search,
+                                "No matching items",
+                                "Try clearing your search or changing the active date filter.",
+                                false,
+                            ),
+                            _ => (Icon::Usb, EN.state_disconnected, EN.hint_android_usb, true),
+                        }
+                    };
                 icons::paint(ui.painter(), icon_rect, icon, pal.text_muted);
-                ui.add_space(12.0);
+                ui.add_space(SPACE_3);
                 ui.label(
                     RichText::new(heading)
-                        .size(22.0)
-                        .strong()
+                        .font(Palette::semibold(20.0))
                         .color(pal.text_primary),
                 );
-                ui.add_space(8.0);
-                ui.label(RichText::new(body).size(13.5).color(pal.text_secondary));
-                if matches!(
-                    self.device_state,
-                    DeviceState::Disconnected | DeviceState::Error(_)
-                ) {
-                    ui.add_space(4.0);
+                ui.add_space(SPACE_2);
+                ui.label(
+                    RichText::new(body)
+                        .font(Palette::regular(FONT_BODY))
+                        .color(pal.text_secondary),
+                );
+                if show_connect {
+                    ui.add_space(SPACE_4);
+                    ui.horizontal(|ui| {
+                        if action_button(
+                            ui,
+                            pal,
+                            EN.action_rescan,
+                            Some(Icon::Refresh),
+                            ButtonVariant::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_device_discovery();
+                        }
+                        if action_button(
+                            ui,
+                            pal,
+                            EN.action_demo_mode,
+                            Some(Icon::Photos),
+                            ButtonVariant::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.start_mock_device(1200);
+                        }
+                    });
+                    ui.add_space(SPACE_3);
                     ui.label(
-                        RichText::new(EN.hint_iphone_trust)
-                            .size(12.5)
+                        RichText::new(EN.label_read_only)
+                            .font(Palette::regular(FONT_CAPTION))
                             .color(pal.text_muted),
                     );
                 }
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    if ui.button(EN.action_rescan).clicked() {
-                        self.trigger_device_discovery();
-                    }
-                    let demo_btn = egui::Button::new(
-                        RichText::new(EN.action_demo_mode).color(pal.accent_text),
-                    )
-                    .fill(pal.accent);
-                    if ui.add(demo_btn).clicked() {
-                        self.start_mock_device(1200);
-                    }
-                });
-                ui.add_space(16.0);
-                ui.label(
-                    RichText::new(EN.label_read_only)
-                        .size(11.5)
-                        .color(pal.text_muted),
-                );
             });
         });
     }
@@ -1620,153 +2270,240 @@ impl RustyPhotosApp {
     fn render_settings_view(&mut self, ui: &mut Ui) {
         let pal = self.palette;
         let mut theme_changed = false;
+        let mut sources_changed = false;
 
         ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
             ui.label(
                 RichText::new("Settings")
-                    .size(26.0)
-                    .strong()
+                    .font(Palette::semibold(FONT_TITLE))
                     .color(pal.text_primary),
             );
-            ui.add_space(16.0);
+            ui.add_space(SPACE_4);
 
-            egui::Frame::NONE
-                .fill(pal.bg_surface)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_max_width(640.0);
-                    ui.label(RichText::new("Appearance").strong().size(15.0));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        for (mode, lbl) in [
-                            (ThemeMode::Dark, "Dark"),
-                            (ThemeMode::Light, "Light"),
-                            (ThemeMode::System, "System"),
-                        ] {
-                            if ui
-                                .selectable_label(self.settings.theme == mode, lbl)
-                                .clicked()
-                            {
-                                self.settings.theme = mode;
-                                theme_changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Library & Cache").strong().size(15.0));
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Cache location: {}",
-                            self.settings.cache_dir.display()
-                        ))
-                        .color(pal.text_secondary),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Change cache folder").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.settings.cache_dir = dir;
-                                self.persist_settings();
-                            }
-                        }
-                        if ui.button("Clear cache").clicked() {
-                            self.confirm_clear_cache = true;
-                        }
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "Used: {} across {} thumbnail files (cap: {} MB)",
-                            format_bytes(self.cache_stats.total_bytes),
-                            self.cache_stats.files,
-                            self.settings.max_cache_mb
-                        ))
-                        .size(12.0)
-                        .color(pal.text_muted),
-                    );
-
-                    ui.add_space(10.0);
-                    let mut cap = self.settings.max_cache_mb;
-                    if ui
-                        .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
-                        .changed()
-                    {
-                        self.settings.max_cache_mb = cap;
-                        let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
-                        self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
-                        self.persist_settings();
-                    }
-
-                    let mut sz = self.settings.thumb_size_px;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut sz, 84.0..=280.0)
-                                .text("Default thumbnail size (px)"),
-                        )
-                        .changed()
-                    {
-                        self.settings.thumb_size_px = sz;
-                        self.layout_dirty = true;
-                        self.persist_settings();
-                    }
-
-                    let mut probe = self.settings.max_video_probe_mb;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut probe, 20..=500)
-                                .text("Max video poster probe (MB)"),
-                        )
-                        .changed()
-                    {
-                        self.settings.max_video_probe_mb = probe;
-                        self.persist_settings();
-                    }
-
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Device Connection").strong().size(15.0));
-                    ui.add_space(6.0);
-                    let mut prefer_adb = self.settings.prefer_adb;
-                    let adb_note = if adb_available() {
-                        "Prefer ADB over WPD when USB debugging is authorized (adb found)"
-                    } else {
-                        "Prefer ADB over WPD when available (adb not found on PATH)"
+            // Appearance card
+            settings_card(ui, pal, "Appearance", |ui| {
+                let idx = match self.settings.theme {
+                    ThemeMode::Dark => 0,
+                    ThemeMode::Light => 1,
+                    ThemeMode::System => 2,
+                };
+                if let Some(next) = segmented_control(
+                    ui,
+                    pal,
+                    "theme_mode",
+                    &["Dark", "Light", "System"],
+                    idx,
+                ) {
+                    self.settings.theme = match next {
+                        1 => ThemeMode::Light,
+                        2 => ThemeMode::System,
+                        _ => ThemeMode::Dark,
                     };
-                    if ui.checkbox(&mut prefer_adb, adb_note).changed() {
-                        self.settings.prefer_adb = prefer_adb;
-                        self.persist_settings();
+                    theme_changed = true;
+                }
+                ui.add_space(SPACE_1);
+                ui.label(
+                    RichText::new("Dark uses pitch black surfaces. Light uses warm beige with forest green accents.")
+                        .font(Palette::regular(FONT_SECONDARY))
+                        .color(pal.text_muted),
+                );
+            });
+            ui.add_space(SPACE_3);
+
+            // All Photos source filter card
+            settings_card(ui, pal, "All Photos folders", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Choose which phone folders appear in All Photos. Unchecked folders (for example Telegram Images) stay accessible under Albums.",
+                    )
+                    .font(Palette::regular(FONT_SECONDARY))
+                    .color(pal.text_secondary),
+                );
+                ui.add_space(SPACE_2);
+                ui.horizontal(|ui| {
+                    if action_button(
+                        ui,
+                        pal,
+                        "Hide messaging apps",
+                        Some(Icon::Folder),
+                        ButtonVariant::Secondary,
+                        !self.albums.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        for album in &self.albums {
+                            let lower = format!("{} {}", album.name, album.path).to_ascii_lowercase();
+                            let is_messaging = lower.contains("telegram")
+                                || lower.contains("whatsapp")
+                                || lower.contains("snapchat")
+                                || lower.contains("signal");
+                            if is_messaging
+                                && !self.settings.excluded_all_photos_albums.contains(&album.path)
+                            {
+                                self.settings
+                                    .excluded_all_photos_albums
+                                    .push(album.path.clone());
+                            }
+                        }
+                        sources_changed = true;
                     }
-                    ui.add_space(10.0);
+                    if action_button(
+                        ui,
+                        pal,
+                        "Include all",
+                        Some(Icon::Check),
+                        ButtonVariant::Secondary,
+                        !self.settings.excluded_all_photos_albums.is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.settings.excluded_all_photos_albums.clear();
+                        sources_changed = true;
+                    }
+                });
+                ui.add_space(SPACE_2);
+
+                if self.albums.is_empty() {
                     ui.label(
-                        RichText::new(EN.label_read_only)
-                            .size(12.0)
+                        RichText::new("Connect a phone or load the demo library to tune folder visibility.")
+                            .font(Palette::regular(FONT_SECONDARY))
                             .color(pal.text_muted),
                     );
+                } else {
+                    for album in &self.albums {
+                        let mut included = !self
+                            .settings
+                            .excluded_all_photos_albums
+                            .contains(&album.path);
+                        let label = format!("{}  ({})", album.name, album.item_count);
+                        if fluent_checkbox(ui, pal, &mut included, &label) {
+                            if included {
+                                self.settings
+                                    .excluded_all_photos_albums
+                                    .retain(|p| p != &album.path);
+                            } else if !self
+                                .settings
+                                .excluded_all_photos_albums
+                                .contains(&album.path)
+                            {
+                                self.settings
+                                    .excluded_all_photos_albums
+                                    .push(album.path.clone());
+                            }
+                            sources_changed = true;
+                        }
+                    }
+                }
+            });
+            ui.add_space(SPACE_3);
+
+            // Cache & connection card
+            settings_card(ui, pal, "Library & Cache", |ui| {
+                ui.label(
+                    RichText::new(format!("Location: {}", self.settings.cache_dir.display()))
+                        .font(Palette::regular(FONT_SECONDARY))
+                        .color(pal.text_secondary),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Used: {} across {} thumbnail files (cap: {} MB)",
+                        format_bytes(self.cache_stats.total_bytes),
+                        self.cache_stats.files,
+                        self.settings.max_cache_mb
+                    ))
+                    .font(Palette::regular(FONT_CAPTION))
+                    .color(pal.text_muted),
+                );
+                ui.add_space(SPACE_2);
+                ui.horizontal(|ui| {
+                    if action_button(
+                        ui,
+                        pal,
+                        "Change folder",
+                        Some(Icon::Folder),
+                        ButtonVariant::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.settings.cache_dir = dir;
+                            self.persist_settings();
+                        }
+                    }
+                    if action_button(
+                        ui,
+                        pal,
+                        EN.action_clear_cache,
+                        Some(Icon::Trash),
+                        ButtonVariant::Destructive,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.confirm_clear_cache = true;
+                    }
                 });
 
+                ui.add_space(SPACE_2);
+                let mut cap = self.settings.max_cache_mb;
+                if ui
+                    .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
+                    .changed()
+                {
+                    self.settings.max_cache_mb = cap;
+                    let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
+                    self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
+                    self.persist_settings();
+                }
+
+                let mut probe = self.settings.max_video_probe_mb;
+                if ui
+                    .add(egui::Slider::new(&mut probe, 20..=500).text("Max video probe (MB)"))
+                    .changed()
+                {
+                    self.settings.max_video_probe_mb = probe;
+                    self.persist_settings();
+                }
+
+                ui.add_space(SPACE_2);
+                let mut prefer_adb = self.settings.prefer_adb;
+                let adb_note = if adb_available() {
+                    "Prefer ADB over WPD when USB debugging is authorized (adb found)"
+                } else {
+                    "Prefer ADB over WPD when available (adb not found on PATH)"
+                };
+                if fluent_checkbox(ui, pal, &mut prefer_adb, adb_note) {
+                    self.settings.prefer_adb = prefer_adb;
+                    self.persist_settings();
+                }
+            });
+
             if self.confirm_clear_cache {
-                ui.add_space(12.0);
+                ui.add_space(SPACE_3);
                 egui::Frame::NONE
-                    .fill(pal.bg_surface)
+                    .fill(pal.surface)
                     .stroke(Stroke::new(1.0_f32, pal.destructive))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(14))
+                    .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
+                    .inner_margin(egui::Margin::same(SPACE_4 as i8))
                     .show(ui, |ui| {
                         ui.label(
-                            "Delete all cached thumbnails from disk? Your phone is never touched.",
+                            RichText::new("Delete all cached thumbnails from disk? Your phone is never touched.")
+                                .font(Palette::regular(FONT_BODY))
+                                .color(pal.text_primary),
                         );
+                        ui.add_space(SPACE_2);
                         ui.horizontal(|ui| {
-                            let del_btn = egui::Button::new(
-                                RichText::new("Delete cached thumbnails").color(Color32::WHITE),
+                            if action_button(
+                                ui,
+                                pal,
+                                "Delete cached thumbnails",
+                                Some(Icon::Trash),
+                                ButtonVariant::Destructive,
+                                true,
                             )
-                            .fill(pal.destructive);
-                            if ui.add(del_btn).clicked() {
+                            .clicked()
+                            {
                                 let _ = self.cache.clear();
                                 let _ = self.db.reset_all_thumb_states();
                                 self.textures.clear();
@@ -1774,7 +2511,16 @@ impl RustyPhotosApp {
                                 self.confirm_clear_cache = false;
                                 self.reload_from_db();
                             }
-                            if ui.button("Cancel").clicked() {
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_cancel,
+                                None,
+                                ButtonVariant::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
                                 self.confirm_clear_cache = false;
                             }
                         });
@@ -1787,6 +2533,59 @@ impl RustyPhotosApp {
             self.palette.apply(ui.ctx());
             self.persist_settings();
         }
+        if sources_changed {
+            self.persist_settings();
+            self.reload_from_db();
+        }
+    }
+
+    fn render_permanent_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(targets) = self.confirm_permanent_delete.clone() else {
+            return;
+        };
+        let pal = self.palette;
+        egui::Window::new("Delete permanently from phone?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(440.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "This will permanently delete {} file(s) from your connected phone. This bypasses the phone's own Trash and cannot be undone.",
+                        targets.len()
+                    ))
+                    .font(Palette::regular(FONT_BODY))
+                    .color(pal.text_primary),
+                );
+                ui.add_space(SPACE_3);
+                ui.horizontal(|ui| {
+                    if action_button(
+                        ui,
+                        pal,
+                        EN.action_delete_forever,
+                        Some(Icon::Trash),
+                        ButtonVariant::Destructive,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.start_permanent_delete(targets);
+                    }
+                    if action_button(
+                        ui,
+                        pal,
+                        EN.action_cancel,
+                        None,
+                        ButtonVariant::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.confirm_permanent_delete = None;
+                    }
+                });
+            });
     }
 
     fn render_viewer_overlay(&mut self, ctx: &egui::Context) {
@@ -1805,11 +2604,14 @@ impl RustyPhotosApp {
             .map(|a| a.name.clone())
             .unwrap_or_else(|| "Root".to_string());
         let pal = self.palette;
+        let is_bin = matches!(self.view, GalleryView::RecycleBin);
 
         let mut close = false;
         let mut go_prev = false;
         let mut go_next = false;
         let mut trigger_video = false;
+        let mut delete_current = false;
+        let mut restore_current = false;
 
         egui::Area::new(Id::new("rp_viewer_scrim"))
             .order(egui::Order::Foreground)
@@ -1819,35 +2621,41 @@ impl RustyPhotosApp {
                 ui.painter().rect_filled(screen, 0.0, pal.scrim);
 
                 let viewer = self.viewer.as_mut().expect("viewer checked");
-                let meta_w = if viewer.show_metadata { 280.0 } else { 0.0 };
-                let top_h = 52.0;
+                let meta_w = if viewer.show_metadata {
+                    INSPECTOR_W
+                } else {
+                    0.0
+                };
 
-                // Top viewer toolbar
-                let top_rect = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
-                ui.painter().rect_filled(
+                let top_rect = Rect::from_min_size(screen.min, vec2(screen.width(), TOOLBAR_H));
+                ui.painter().rect_filled(top_rect, 0.0, pal.bg_sidebar);
+                ui.painter().rect_stroke(
                     top_rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(15, 18, 24, 220),
+                    Stroke::new(1.0_f32, pal.border),
+                    egui::StrokeKind::Inside,
                 );
                 ui.allocate_new_ui(
-                    egui::UiBuilder::new().max_rect(top_rect.shrink2(vec2(16.0, 8.0))),
+                    egui::UiBuilder::new().max_rect(top_rect.shrink2(vec2(SPACE_4, SPACE_2))),
                     |ui| {
-                        ui.horizontal(|ui| {
-                            let (cl_r, cl_resp) =
-                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                            icons::paint(
-                                ui.painter(),
-                                cl_r.shrink(3.0),
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                            if icon_button(
+                                ui,
+                                pal,
+                                "viewer_close",
                                 Icon::Close,
-                                Color32::WHITE,
-                            );
-                            if cl_resp.clicked() || ui.button("Close (Esc)").clicked() {
+                                "Close (Esc)",
+                                true,
+                            )
+                            .clicked()
+                            {
                                 close = true;
                             }
                             ui.label(
                                 RichText::new(item.filename.as_ref())
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                    .font(Palette::semibold(FONT_BODY))
+                                    .color(pal.text_primary),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -1855,33 +2663,105 @@ impl RustyPhotosApp {
                                     viewer.index + 1,
                                     self.items.len()
                                 ))
-                                .size(12.0)
-                                .color(Color32::from_rgb(180, 188, 202)),
+                                .font(Palette::regular(FONT_SECONDARY))
+                                .color(pal.text_muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .button(if viewer.show_metadata {
+                                ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                                if action_button(
+                                    ui,
+                                    pal,
+                                    if viewer.show_metadata {
                                         "Hide info"
                                     } else {
                                         "Info"
-                                    })
-                                    .clicked()
+                                    },
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    true,
+                                )
+                                .clicked()
                                 {
                                     viewer.show_metadata = !viewer.show_metadata;
                                 }
+                                if is_bin {
+                                    if action_button(
+                                        ui,
+                                        pal,
+                                        EN.action_delete_forever,
+                                        Some(Icon::Trash),
+                                        ButtonVariant::Destructive,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        delete_current = true;
+                                    }
+                                    if action_button(
+                                        ui,
+                                        pal,
+                                        EN.action_restore,
+                                        Some(Icon::Undo),
+                                        ButtonVariant::Primary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        restore_current = true;
+                                    }
+                                } else if icon_button(
+                                    ui,
+                                    pal,
+                                    "viewer_del",
+                                    Icon::Trash,
+                                    "Move to Recycle Bin (Del)",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    delete_current = true;
+                                }
                                 if item.kind == MediaKind::Photo {
-                                    if ui.button("100%").clicked() {
+                                    if action_button(
+                                        ui,
+                                        pal,
+                                        "100%",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
                                         viewer.zoom = 1.0;
                                         viewer.pan = egui::Vec2::ZERO;
                                     }
-                                    if ui.button("+").clicked() {
+                                    if action_button(
+                                        ui,
+                                        pal,
+                                        "+",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
                                         viewer.zoom = (viewer.zoom * 1.25).clamp(0.5, 8.0);
                                     }
                                     ui.label(
                                         RichText::new(format!("{:.0}%", viewer.zoom * 100.0))
-                                            .color(Color32::WHITE),
+                                            .font(Palette::regular(FONT_SECONDARY))
+                                            .color(pal.text_secondary),
                                     );
-                                    if ui.button("-").clicked() {
+                                    if action_button(
+                                        ui,
+                                        pal,
+                                        "-",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
                                         viewer.zoom = (viewer.zoom / 1.25).clamp(0.5, 8.0);
                                     }
                                 }
@@ -1890,9 +2770,8 @@ impl RustyPhotosApp {
                     },
                 );
 
-                // Main canvas
                 let canvas_rect = Rect::from_min_max(
-                    pos2(screen.left(), screen.top() + top_h),
+                    pos2(screen.left(), screen.top() + TOOLBAR_H),
                     pos2(screen.right() - meta_w, screen.bottom()),
                 );
                 let canvas_resp = ui.interact(
@@ -1917,7 +2796,6 @@ impl RustyPhotosApp {
                     }
                 }
 
-                // Choose full texture first, else instant thumbnail texture
                 let tex = viewer
                     .full_texture
                     .as_ref()
@@ -1939,29 +2817,29 @@ impl RustyPhotosApp {
                 }
 
                 if item.kind == MediaKind::Video {
-                    let btn_rect = Rect::from_center_size(canvas_rect.center(), vec2(220.0, 44.0));
+                    let btn_rect =
+                        Rect::from_center_size(canvas_rect.center(), vec2(220.0, CONTROL_H + 8.0));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
                         let label = if viewer.video_opening {
                             "Preparing video..."
                         } else {
                             EN.action_open_video
                         };
-                        let btn = egui::Button::new(RichText::new(label).color(pal.accent_text))
-                            .fill(pal.accent)
-                            .min_size(vec2(220.0, 40.0));
-                        if ui
-                            .add_enabled(
-                                !viewer.video_opening && self.active_transport.is_some(),
-                                btn,
-                            )
-                            .clicked()
+                        if action_button(
+                            ui,
+                            pal,
+                            label,
+                            Some(Icon::Play),
+                            ButtonVariant::Primary,
+                            !viewer.video_opening && self.active_transport.is_some(),
+                        )
+                        .clicked()
                         {
                             trigger_video = true;
                         }
                     });
                 }
 
-                // Prev / Next arrows
                 if viewer.index > 0 {
                     let prev_r = Rect::from_center_size(
                         pos2(canvas_rect.left() + 30.0, canvas_rect.center().y),
@@ -1970,14 +2848,14 @@ impl RustyPhotosApp {
                     let resp = ui.interact(prev_r, Id::new("viewer_prev"), Sense::click());
                     ui.painter().rect_filled(
                         prev_r,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(15, 18, 24, 170),
+                        CornerRadius::same(RADIUS_CONTROL as u8),
+                        pal.surface,
                     );
                     icons::paint(
                         ui.painter(),
                         prev_r.shrink(10.0),
                         Icon::ChevronLeft,
-                        Color32::WHITE,
+                        pal.text_primary,
                     );
                     if resp.clicked() {
                         go_prev = true;
@@ -1991,27 +2869,26 @@ impl RustyPhotosApp {
                     let resp = ui.interact(next_r, Id::new("viewer_next"), Sense::click());
                     ui.painter().rect_filled(
                         next_r,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(15, 18, 24, 170),
+                        CornerRadius::same(RADIUS_CONTROL as u8),
+                        pal.surface,
                     );
                     icons::paint(
                         ui.painter(),
                         next_r.shrink(10.0),
                         Icon::ChevronRight,
-                        Color32::WHITE,
+                        pal.text_primary,
                     );
                     if resp.clicked() {
                         go_next = true;
                     }
                 }
 
-                // Metadata side drawer
                 if viewer.show_metadata {
                     let meta_rect = Rect::from_min_max(
-                        pos2(screen.right() - meta_w, screen.top() + top_h),
+                        pos2(screen.right() - meta_w, screen.top() + TOOLBAR_H),
                         screen.max,
                     );
-                    ui.painter().rect_filled(meta_rect, 0.0, pal.bg_surface);
+                    ui.painter().rect_filled(meta_rect, 0.0, pal.surface);
                     ui.painter().rect_stroke(
                         meta_rect,
                         0.0,
@@ -2019,15 +2896,14 @@ impl RustyPhotosApp {
                         egui::StrokeKind::Inside,
                     );
                     ui.allocate_new_ui(
-                        egui::UiBuilder::new().max_rect(meta_rect.shrink(16.0)),
+                        egui::UiBuilder::new().max_rect(meta_rect.shrink(SPACE_4)),
                         |ui| {
                             ui.label(
                                 RichText::new("Details")
-                                    .size(16.0)
-                                    .strong()
+                                    .font(Palette::semibold(FONT_SECTION))
                                     .color(pal.text_primary),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(SPACE_3);
                             meta_row(ui, pal, "Filename", item.filename.as_ref());
                             meta_row(ui, pal, "Album", &album_name);
                             meta_row(ui, pal, "Date", &format_timestamp(item.effective_ts));
@@ -2045,19 +2921,23 @@ impl RustyPhotosApp {
                             }
                             meta_row(ui, pal, "Device path", item.path.as_ref());
                             if viewer.loading_full {
-                                ui.add_space(8.0);
+                                ui.add_space(SPACE_2);
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
                                         RichText::new("Loading full resolution...")
-                                            .size(12.0)
+                                            .font(Palette::regular(FONT_SECONDARY))
                                             .color(pal.text_secondary),
                                     );
                                 });
                             }
                             if let Some(err) = &viewer.load_error {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new(err).size(11.5).color(pal.warning));
+                                ui.add_space(SPACE_2);
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(Palette::regular(FONT_CAPTION))
+                                        .color(pal.warning),
+                                );
                             }
                         },
                     );
@@ -2066,6 +2946,16 @@ impl RustyPhotosApp {
 
         if close {
             self.viewer = None;
+        } else if restore_current {
+            self.viewer = None;
+            self.restore_items(&[item.id]);
+        } else if delete_current {
+            if is_bin {
+                self.viewer = None;
+                self.confirm_permanent_delete = Some(vec![item]);
+            } else {
+                self.move_items_to_recycle_bin(vec![item.id]);
+            }
         } else if go_prev {
             self.open_viewer_at(viewer_idx - 1);
         } else if go_next {
@@ -2099,29 +2989,37 @@ impl RustyPhotosApp {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .fixed_size(vec2(440.0, 0.0))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
+                ui.add_space(SPACE_1);
                 ui.label(
-                    RichText::new("Fast, read-only phone gallery over USB.")
-                        .size(16.0)
-                        .strong()
+                    RichText::new("Fast phone gallery over USB.")
+                        .font(Palette::semibold(FONT_SECTION))
                         .color(pal.text_primary),
                 );
-                ui.add_space(8.0);
+                ui.add_space(SPACE_2);
                 ui.label(
                     RichText::new(
-                        "RustyPhotos scans your phone's shared photo and video folders to build a local cache (index and small thumbnails) on this PC so browsing stays fast.",
+                        "RustyPhotos indexes your phone's shared photo and video folders into a local cache so browsing stays instant.",
                     )
+                    .font(Palette::regular(FONT_BODY))
                     .color(pal.text_secondary),
                 );
-                ui.add_space(8.0);
+                ui.add_space(SPACE_2);
                 ui.label(
                     RichText::new(EN.label_read_only)
+                        .font(Palette::regular(FONT_SECONDARY))
                         .color(pal.success),
                 );
-                ui.add_space(12.0);
-                let btn = egui::Button::new(RichText::new("Continue").color(pal.accent_text))
-                    .fill(pal.accent);
-                if ui.add(btn).clicked() {
+                ui.add_space(SPACE_3);
+                if action_button(
+                    ui,
+                    pal,
+                    "Continue",
+                    None,
+                    ButtonVariant::Primary,
+                    true,
+                )
+                .clicked()
+                {
                     self.settings.first_run_acknowledged = true;
                     self.persist_settings();
                 }
@@ -2131,28 +3029,39 @@ impl RustyPhotosApp {
 
 impl eframe::App for RustyPhotosApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.applied_scale {
+            if let Some(scale) = self.scale_override {
+                ctx.set_pixels_per_point(scale);
+            }
+            self.applied_scale = true;
+        }
+
         self.drain_events(ctx);
         self.handle_global_keys(ctx);
 
         self.render_sidebar(ctx);
-        self.render_topbar(ctx);
+        self.render_toolbar(ctx);
 
         let pal = self.palette;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(pal.bg_canvas)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
+                    .fill(pal.bg)
+                    .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8)),
             )
-            .show(ctx, |ui| match self.view {
-                GalleryView::Albums => self.render_albums_view(ui),
-                GalleryView::Settings => self.render_settings_view(ui),
-                _ => self.render_gallery_grid(ui),
+            .show(ctx, |ui| {
+                self.render_context_bars(ui);
+                match self.view {
+                    GalleryView::Albums => self.render_albums_view(ui),
+                    GalleryView::Settings => self.render_settings_view(ui),
+                    _ => self.render_gallery_grid(ui),
+                }
             });
 
         if self.viewer.is_some() {
             self.render_viewer_overlay(ctx);
         }
+        self.render_permanent_delete_modal(ctx);
         self.render_first_run_modal(ctx);
     }
 
@@ -2168,6 +3077,25 @@ impl eframe::App for RustyPhotosApp {
         }
         self.persist_settings();
     }
+}
+
+fn settings_card(ui: &mut Ui, pal: Palette, heading: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
+        .inner_margin(egui::Margin::same(SPACE_4 as i8))
+        .show(ui, |ui| {
+            let card_w = ui.available_width().min(680.0);
+            ui.set_width(card_w);
+            ui.label(
+                RichText::new(heading)
+                    .font(Palette::semibold(FONT_SECTION))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(SPACE_2);
+            body(ui);
+        });
 }
 
 async fn discover_and_connect(prefer_adb: bool, tx: mpsc::UnboundedSender<BackendEvent>) {
@@ -2359,7 +3287,6 @@ fn paint_image_cover(
     rect: Rect,
     tex_id: egui::TextureId,
     img_size: egui::Vec2,
-    rounding: f32,
 ) {
     if img_size.x <= 0.0 || img_size.y <= 0.0 {
         return;
@@ -2375,14 +3302,21 @@ fn paint_image_cover(
         let pad = (1.0 - keep) * 0.5;
         Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
     };
-    let _ = rounding;
     painter.image(tex_id, rect, uv, Color32::WHITE);
 }
 
 fn meta_row(ui: &mut Ui, pal: Palette, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(11.0).color(pal.text_muted));
-    ui.label(RichText::new(value).size(12.5).color(pal.text_primary));
-    ui.add_space(6.0);
+    ui.label(
+        RichText::new(label)
+            .font(Palette::regular(FONT_CAPTION))
+            .color(pal.text_muted),
+    );
+    ui.label(
+        RichText::new(value)
+            .font(Palette::regular(FONT_SECONDARY))
+            .color(pal.text_primary),
+    );
+    ui.add_space(SPACE_2);
 }
 
 fn format_timestamp(unix_secs: i64) -> String {

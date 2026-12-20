@@ -370,4 +370,77 @@ mod tests {
         assert!(aborted.aborted);
         assert_eq!(db.count_media(&info.id.0).expect("preserved"), 20);
     }
+
+    #[tokio::test]
+    async fn recycle_bin_and_excluded_albums_work() {
+        let db = IndexDb::open_in_memory().expect("open mem db");
+        let transport: Arc<dyn DeviceTransport> = Arc::new(MockTransport::from_entries(
+            "dev-bin",
+            vec![
+                sample_entry("Internal storage/DCIM/Camera/cam.jpg", 100, 1_700_000_010),
+                sample_entry(
+                    "Internal storage/Pictures/Telegram Images/tg.jpg",
+                    200,
+                    1_700_000_020,
+                ),
+            ],
+        ));
+        let info = transport.connect().await.expect("connect");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_index_scan(
+            transport,
+            &info,
+            db.clone(),
+            ScanOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .await
+        .expect("scan");
+
+        // Excluding Telegram from All Photos hides it there while keeping it in Albums.
+        let filtered = db
+            .query_summaries(
+                "dev-bin",
+                &MediaFilter {
+                    excluded_album_paths: vec![
+                        "Internal storage/Pictures/Telegram Images".to_string()
+                    ],
+                    ..MediaFilter::default()
+                },
+                SortOrder::NewestFirst,
+            )
+            .expect("filtered");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].filename.as_ref(), "cam.jpg");
+        assert_eq!(db.list_albums("dev-bin").expect("albums").len(), 2);
+
+        // Soft delete moves to Recycle Bin; restore (Ctrl+Z undo) brings it back.
+        let cam_id = filtered[0].id;
+        assert_eq!(
+            db.move_to_recycle_bin(&[cam_id], 1_700_000_100)
+                .expect("bin"),
+            1
+        );
+        assert_eq!(db.count_recycle_bin("dev-bin").expect("bin count"), 1);
+        let in_bin = db
+            .query_summaries(
+                "dev-bin",
+                &MediaFilter {
+                    only_deleted: true,
+                    ..MediaFilter::default()
+                },
+                SortOrder::NewestFirst,
+            )
+            .expect("in bin");
+        assert_eq!(in_bin.len(), 1);
+        assert_eq!(in_bin[0].id, cam_id);
+
+        assert_eq!(db.restore_from_recycle_bin(&[cam_id]).expect("restore"), 1);
+        assert_eq!(db.count_recycle_bin("dev-bin").expect("empty bin"), 0);
+        let active = db
+            .query_summaries("dev-bin", &MediaFilter::default(), SortOrder::NewestFirst)
+            .expect("active");
+        assert_eq!(active.len(), 2);
+    }
 }

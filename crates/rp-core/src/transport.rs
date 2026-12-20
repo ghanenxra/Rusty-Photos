@@ -33,4 +33,14 @@ pub trait DeviceTransport: Send + Sync {
 
     /// Subscribe to live connection/state events emitted by the transport.
     fn events(&self) -> BoxStream<'static, DeviceEvent>;
+
+    /// Permanently delete a media object from the connected device.
+    ///
+    /// Callers MUST gate this behind explicit user confirmation inside the Recycle Bin.
+    /// Normal browsing and scanning sessions remain strictly read-only.
+    async fn delete_media(&self, _id: &RemoteId) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported(
+            "Permanent delete on device is not supported by this transport.".to_string(),
+        ))
+    }
 }

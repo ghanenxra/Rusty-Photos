@@ -265,6 +265,7 @@ pub enum GalleryView {
     Favorites,
     Albums,
     Album(i64),
+    RecycleBin,
     Settings,
 }
 
@@ -274,6 +275,8 @@ pub struct MediaFilter {
     pub kind: Option<MediaKind>,
     pub album_id: Option<i64>,
     pub favorites_only: bool,
+    pub only_deleted: bool,
+    pub excluded_album_paths: Vec<String>,
     pub date_range: DateRange,
     pub search: String,
 }
@@ -327,6 +330,8 @@ pub struct AppSettings {
     pub sort_order: SortOrder,
     pub first_run_acknowledged: bool,
     pub prefer_adb: bool,
+    #[serde(default)]
+    pub excluded_all_photos_albums: Vec<String>,
 }
 
 impl AppSettings {
@@ -342,6 +347,7 @@ impl AppSettings {
             sort_order: SortOrder::NewestFirst,
             first_run_acknowledged: false,
             prefer_adb: false,
+            excluded_all_photos_albums: Vec::new(),
         }
     }
 }

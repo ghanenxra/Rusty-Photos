@@ -247,10 +247,13 @@ impl IndexDb {
         )?;
         tx.execute(
             "UPDATE albums SET
-                item_count = (SELECT COUNT(*) FROM media m WHERE m.album_id = albums.id),
+                item_count = (
+                    SELECT COUNT(*) FROM media m
+                    WHERE m.album_id = albums.id AND m.deleted_at IS NULL
+                ),
                 cover_media_id = (
                     SELECT m.id FROM media m
-                    WHERE m.album_id = albums.id
+                    WHERE m.album_id = albums.id AND m.deleted_at IS NULL
                     ORDER BY COALESCE(m.taken_at, m.modified_at) DESC, m.id DESC
                     LIMIT 1
                 )
@@ -263,6 +266,54 @@ impl IndexDb {
             |r| r.get(0),
         )?;
         tx.commit()?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Move items softly into the Recycle Bin (leaves phone files untouched).
+    pub fn move_to_recycle_bin(&self, ids: &[i64], deleted_at: i64) -> Result<usize, IndexError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE media SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL")?;
+            for id in ids {
+                changed += stmt.execute(params![deleted_at, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Restore items from the Recycle Bin back into active gallery views.
+    pub fn restore_from_recycle_bin(&self, ids: &[i64]) -> Result<usize, IndexError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE media SET deleted_at = NULL WHERE id = ?1")?;
+            for id in ids {
+                changed += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Count items currently sitting inside a device's Recycle Bin.
+    pub fn count_recycle_bin(&self, device_id: &str) -> Result<u64, IndexError> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media WHERE device_id = ?1 AND deleted_at IS NOT NULL",
+            params![device_id],
+            |r| r.get(0),
+        )?;
         Ok(count.max(0) as u64)
     }
 
@@ -316,6 +367,21 @@ impl IndexDb {
             SortOrder::NewestFirst => "DESC",
             SortOrder::OldestFirst => "ASC",
         };
+        let deleted_clause = if filter.only_deleted {
+            "m.deleted_at IS NOT NULL"
+        } else {
+            "m.deleted_at IS NULL"
+        };
+        let mut exclude_clause = String::new();
+        if !filter.only_deleted && !filter.excluded_album_paths.is_empty() {
+            let placeholders: Vec<String> = (0..filter.excluded_album_paths.len())
+                .map(|i| format!("?{}", 9 + i))
+                .collect();
+            exclude_clause = format!(
+                " AND COALESCE(a.path, '') NOT IN ({})",
+                placeholders.join(", ")
+            );
+        }
         let sql = format!(
             "SELECT m.id, COALESCE(m.album_id, 0), COALESCE(m.taken_at, m.modified_at) AS eff_ts,
                     m.size, COALESCE(m.width, 0), COALESCE(m.height, 0), COALESCE(m.duration_ms, 0),
@@ -323,12 +389,14 @@ impl IndexDb {
              FROM media m
              LEFT JOIN albums a ON a.id = m.album_id
              WHERE m.device_id = ?1
+               AND {deleted_clause}
                AND (?2 IS NULL OR m.kind = ?2)
                AND (?3 IS NULL OR m.album_id = ?3)
                AND (?4 = 0 OR m.is_favorite = 1)
                AND (?5 IS NULL OR COALESCE(m.taken_at, m.modified_at) >= ?5)
                AND (?6 IS NULL OR COALESCE(m.taken_at, m.modified_at) <= ?6)
                AND (?7 = '' OR m.filename LIKE ?8 OR COALESCE(a.name, '') LIKE ?8)
+               {exclude_clause}
              ORDER BY eff_ts {order}, m.id {order}"
         );
 
@@ -336,38 +404,42 @@ impl IndexDb {
         let search_trimmed = filter.search.trim();
         let search_like = format!("%{search_trimmed}%");
 
+        let mut bind_vals: Vec<rusqlite::types::Value> = vec![
+            device_id.to_string().into(),
+            kind_param.map(ToOwned::to_owned).into(),
+            filter.album_id.into(),
+            i64::from(filter.favorites_only).into(),
+            filter.date_range.from_ts.into(),
+            filter.date_range.to_ts.into(),
+            search_trimmed.to_string().into(),
+            search_like.into(),
+        ];
+        if !filter.only_deleted {
+            for path in &filter.excluded_album_paths {
+                bind_vals.push(path.clone().into());
+            }
+        }
+
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(
-                params![
-                    device_id,
-                    kind_param,
-                    filter.album_id,
-                    i64::from(filter.favorites_only),
-                    filter.date_range.from_ts,
-                    filter.date_range.to_ts,
-                    search_trimmed,
-                    search_like,
-                ],
-                |row| {
-                    Ok(MediaSummary {
-                        id: row.get(0)?,
-                        album_id: row.get(1)?,
-                        effective_ts: row.get(2)?,
-                        size: row.get::<_, i64>(3)?.max(0) as u64,
-                        width: row.get::<_, i64>(4)?.max(0) as u32,
-                        height: row.get::<_, i64>(5)?.max(0) as u32,
-                        duration_ms: row.get::<_, i64>(6)?.max(0) as u32,
-                        kind: MediaKind::parse(&row.get::<_, String>(7)?),
-                        thumb_state: ThumbState::from_i64(row.get(8)?),
-                        is_favorite: row.get::<_, i64>(9)? != 0,
-                        hash: Arc::from(row.get::<_, String>(10)?),
-                        filename: Arc::from(row.get::<_, String>(11)?),
-                        remote_id: Arc::from(row.get::<_, String>(12)?),
-                        path: Arc::from(row.get::<_, String>(13)?),
-                    })
-                },
-            )?
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                Ok(MediaSummary {
+                    id: row.get(0)?,
+                    album_id: row.get(1)?,
+                    effective_ts: row.get(2)?,
+                    size: row.get::<_, i64>(3)?.max(0) as u64,
+                    width: row.get::<_, i64>(4)?.max(0) as u32,
+                    height: row.get::<_, i64>(5)?.max(0) as u32,
+                    duration_ms: row.get::<_, i64>(6)?.max(0) as u32,
+                    kind: MediaKind::parse(&row.get::<_, String>(7)?),
+                    thumb_state: ThumbState::from_i64(row.get(8)?),
+                    is_favorite: row.get::<_, i64>(9)? != 0,
+                    hash: Arc::from(row.get::<_, String>(10)?),
+                    filename: Arc::from(row.get::<_, String>(11)?),
+                    remote_id: Arc::from(row.get::<_, String>(12)?),
+                    path: Arc::from(row.get::<_, String>(13)?),
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -527,5 +599,26 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
              ON media(album_id, taken_at DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_media_device_hash
              ON media(device_id, hash);",
-    )
+    )?;
+
+    // Idempotent v1.1 migration: add `deleted_at` column for soft Recycle Bin support.
+    let mut has_deleted_at = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in names.flatten() {
+            if name == "deleted_at" {
+                has_deleted_at = true;
+                break;
+            }
+        }
+    }
+    if !has_deleted_at {
+        conn.execute("ALTER TABLE media ADD COLUMN deleted_at INTEGER", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_media_deleted ON media(device_id, deleted_at)",
+        [],
+    )?;
+    Ok(())
 }

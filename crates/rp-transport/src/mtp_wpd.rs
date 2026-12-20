@@ -170,6 +170,20 @@ impl DeviceTransport for WpdTransport {
             DeviceEvent::StateChanged(DeviceState::Ready)
         }))
     }
+
+    async fn delete_media(&self, id: &RemoteId) -> Result<(), TransportError> {
+        #[cfg(windows)]
+        {
+            self.worker.delete_object(id.0.clone()).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = id;
+            Err(TransportError::Unsupported(
+                "WPD is only available on Windows".to_string(),
+            ))
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -188,17 +202,18 @@ mod windows_wpd {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Devices::PortableDevices::{
         IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection,
-        IPortableDeviceManager, IPortableDeviceProperties, IPortableDeviceResources,
-        IPortableDeviceValues, PortableDeviceFTM, PortableDeviceKeyCollection,
-        PortableDeviceManager, PortableDeviceValues, WPD_CLIENT_DESIRED_ACCESS,
+        IPortableDeviceManager, IPortableDevicePropVariantCollection, IPortableDeviceProperties,
+        IPortableDeviceResources, IPortableDeviceValues, PortableDeviceFTM,
+        PortableDeviceKeyCollection, PortableDeviceManager, PortableDevicePropVariantCollection,
+        PortableDeviceValues, PORTABLE_DEVICE_DELETE_NO_RECURSION, WPD_CLIENT_DESIRED_ACCESS,
         WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME, WPD_CLIENT_REVISION,
         WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_MEDIA_DURATION,
         WPD_MEDIA_HEIGHT, WPD_MEDIA_WIDTH, WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_AUTHORED,
-        WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_ISHIDDEN, WPD_OBJECT_NAME,
+        WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_ID, WPD_OBJECT_ISHIDDEN, WPD_OBJECT_NAME,
         WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
         WPD_RESOURCE_THUMBNAIL,
     };
-    use windows::Win32::Foundation::{GENERIC_READ, PROPERTYKEY};
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, PROPERTYKEY};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_SET,
@@ -241,6 +256,10 @@ mod windows_wpd {
             object_id: String,
             writer: DuplexStream,
             started: oneshot::Sender<Result<(), TransportError>>,
+        },
+        DeleteObject {
+            object_id: String,
+            reply: oneshot::Sender<Result<(), TransportError>>,
         },
     }
 
@@ -305,6 +324,14 @@ mod windows_wpd {
                     writer,
                     started,
                 })
+                .map_err(|_| TransportError::Disconnected)?;
+            rx.await.map_err(|_| TransportError::Disconnected)?
+        }
+
+        pub async fn delete_object(&self, object_id: String) -> Result<(), TransportError> {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(Command::DeleteObject { object_id, reply })
                 .map_err(|_| TransportError::Disconnected)?;
             rx.await.map_err(|_| TransportError::Disconnected)?
         }
@@ -514,7 +541,70 @@ mod windows_wpd {
                         }
                     }
                 }
+                Command::DeleteObject { object_id, reply } => {
+                    let res = delete_object_permanently(&wpd_id, &object_id);
+                    let _ = reply.send(res);
+                }
             }
+        }
+    }
+
+    // Dedicated, short-lived write-enabled WPD session invoked ONLY after explicit Recycle Bin confirmation.
+    fn delete_object_permanently(wpd_id: &str, object_id: &str) -> Result<(), TransportError> {
+        unsafe {
+            let client: IPortableDeviceValues =
+                CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| TransportError::Backend(format!("delete client info: {e}")))?;
+            let app_name = to_wide("RustyPhotos");
+            let _ = client.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
+            let _ = client.SetUnsignedIntegerValue(
+                &WPD_CLIENT_DESIRED_ACCESS,
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+            );
+
+            let device: IPortableDevice =
+                CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| TransportError::Backend(format!("PortableDeviceFTM: {e}")))?;
+            let wide_id = to_wide(wpd_id);
+            device
+                .Open(PCWSTR(wide_id.as_ptr()), &client)
+                .map_err(map_hresult_to_transport)?;
+
+            let content = device
+                .Content()
+                .map_err(|e| TransportError::Backend(format!("delete content: {e}")))?;
+            let holder: IPortableDeviceValues =
+                CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| TransportError::Backend(format!("delete holder: {e}")))?;
+            let wide_obj = to_wide(object_id);
+            holder
+                .SetStringValue(&WPD_OBJECT_ID, PCWSTR(wide_obj.as_ptr()))
+                .map_err(|e| TransportError::Backend(format!("delete object id: {e}")))?;
+            let pv = holder
+                .GetValue(&WPD_OBJECT_ID)
+                .map_err(|e| TransportError::Backend(format!("delete propvariant: {e}")))?;
+
+            let ids: IPortableDevicePropVariantCollection = CoCreateInstance(
+                &PortableDevicePropVariantCollection,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .map_err(|e| TransportError::Backend(format!("delete collection: {e}")))?;
+            ids.Add(&pv)
+                .map_err(|e| TransportError::Backend(format!("delete collection add: {e}")))?;
+
+            content
+                .Delete(
+                    PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+                    &ids,
+                    std::ptr::null_mut(),
+                )
+                .map_err(map_hresult_to_transport)?;
+            info!("Deleted object permanently from phone via Recycle Bin confirmation");
+            Ok(())
         }
     }
 
@@ -526,7 +616,7 @@ mod windows_wpd {
             let app_name = to_wide("RustyPhotos");
             let _ = client.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 0);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
             // Enforce read-only access at the Windows Portable Devices boundary.
             // Note: WPD_CLIENT_DESIRED_ACCESS takes Win32 GENERIC_* flags (not STGM_READ = 0).

@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod components;
 mod exporter;
 mod grid;
 mod icons;
@@ -27,7 +28,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use crate::app::RustyPhotosApp;
+use crate::app::{LaunchOptions, RustyPhotosApp};
 use crate::grid::GridLayout;
 use crate::settings::{app_data_dir, load_settings};
 
@@ -36,6 +37,22 @@ fn main() -> Result<()> {
     let mock_count = parse_usize_flag(&args, "--mock-count");
     let bench_count = parse_usize_flag(&args, "--bench-stress");
     let probe_device = args.iter().any(|a| a == "--probe-device");
+    let theme_override = parse_str_flag(&args, "--theme").and_then(|s| match s.as_str() {
+        "dark" => Some(rp_core::ThemeMode::Dark),
+        "light" => Some(rp_core::ThemeMode::Light),
+        "system" => Some(rp_core::ThemeMode::System),
+        _ => None,
+    });
+    let scale_override = parse_str_flag(&args, "--scale").and_then(|s| s.parse::<f32>().ok());
+    let initial_view = parse_str_flag(&args, "--view").and_then(|s| match s.as_str() {
+        "photos" => Some(rp_core::GalleryView::AllPhotos),
+        "videos" => Some(rp_core::GalleryView::AllVideos),
+        "albums" => Some(rp_core::GalleryView::Albums),
+        "bin" => Some(rp_core::GalleryView::RecycleBin),
+        "settings" => Some(rp_core::GalleryView::Settings),
+        _ => None,
+    });
+    let skip_first_run = args.iter().any(|a| a == "--skip-first-run");
 
     let base_dir = app_data_dir();
     let log_dir = base_dir.join("logs");
@@ -73,11 +90,19 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
+    let launch = LaunchOptions {
+        mock_count,
+        theme_override,
+        scale_override,
+        initial_view,
+        skip_first_run,
+    };
+
     eframe::run_native(
         "RustyPhotos",
         native_options,
         Box::new(move |cc| {
-            RustyPhotosApp::new(cc, base_dir, settings, rt, mock_count)
+            RustyPhotosApp::new(cc, base_dir, settings, rt, launch)
                 .map(|app| Box::new(app) as Box<dyn eframe::App>)
                 .map_err(|e| {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -91,6 +116,11 @@ fn main() -> Result<()> {
 fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
     let pos = args.iter().position(|a| a == flag)?;
     args.get(pos + 1)?.parse::<usize>().ok()
+}
+
+fn parse_str_flag(args: &[String], flag: &str) -> Option<String> {
+    let pos = args.iter().position(|a| a == flag)?;
+    args.get(pos + 1).cloned()
 }
 
 fn run_headless_stress_bench(rt: &tokio::runtime::Runtime, count: usize) -> Result<()> {

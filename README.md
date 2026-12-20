@@ -1,8 +1,8 @@
 # RustyPhotos
 
-A lightweight native Windows 10/11 desktop app written in Rust that displays your USB-connected Android phone or iPhone gallery like a native phone gallery app: **All Photos**, **All Videos**, **Albums/Folders**, and **Favorites** (when exposed by the device).
+A lightweight native Windows 10/11 desktop app written in Rust that displays your USB-connected Android phone or iPhone gallery like a native phone gallery app: **All Photos**, **All Videos**, **Albums/Folders**, **Favorites** (when exposed by the device), and **Recycle Bin**.
 
-Strictly **read-only** toward the phone, with **zero telemetry**, **zero network calls** in v1, and **no Electron or bundled browser**.
+Browsing and scanning are **read-only** toward the phone; permanent device deletion is strictly gated behind explicit confirmation inside **Recycle Bin**. Zero telemetry, zero network calls, and no Electron or bundled browser.
 
 ## Key Features
 
@@ -12,7 +12,10 @@ Strictly **read-only** toward the phone, with **zero telemetry**, **zero network
   - Optional read-only ADB CLI backend (`devices -l`, `shell find`, `shell stat`, `exec-out cat`).
   - iPhone DCIM browsing via Apple Mobile Device Support + WPD (see [docs/DEVICE_NOTES.md](docs/DEVICE_NOTES.md) for platform limits).
   - Compiling `NetworkTransport` stub behind `DeviceTransport` for future LAN/Wi-Fi mode (M8).
-- **Static read-only guard:** `crates/rp-transport/tests/read_only_guard.rs` fails tests if write, delete, move, or rename tokens appear in transport code.
+- **Themes & Fluent UI (v1.1):** Single 48 px toolbar with reusable 32 px controls, embedded Lucide-style SVG vector icons (zero extra crates), runtime `Segoe UI Variable` typography, 2 px accent focus rings, **pitch-dark neutral mode** (`#000000`), and **beige + forest-green light mode** (`#F3EDE2` / `#22543D`).
+- **All Photos folder filter (v1.1):** Choose which folders appear in **All Photos** under Settings (plus one-click **Hide messaging apps** and **Include all**); unchecked folders like Telegram Images stay visible in **Albums**.
+- **Recycle Bin & undo (v1.1):** Press `Del` to move items to the local Recycle Bin without touching the phone, `Ctrl+Z` to undo the latest deletion, and confirm **Delete permanently** inside Recycle Bin to remove the file from the connected phone via a dedicated short-lived write session.
+- **Static safety guard:** `crates/rp-transport/tests/read_only_guard.rs` enforces that write/rename/create/set APIs are absent everywhere and `.Delete(` / `GENERIC_WRITE` exist exclusively inside `mtp_wpd.rs::delete_object_permanently`.
 - **WAL SQLite cache & incremental diff:** Fast startup from local cache (`%LOCALAPPDATA%\RustyPhotos\cache\index.db`) with batched transactions and reconnect diffing by `(path, size, modified_at, remote_id)`. Aborted or unplugged scans never wipe unvisited cached rows.
 - **Priority thumbnail pipeline & LRU disk cache:** Bounded background worker pool (`BinaryHeap` priority queue: viewer > visible > prefetch > background). Prefers device-side WPD thumbnails and 128 KB EXIF `IFD1` range reads before full downloads. Uses Windows WIC for HEIC/HEIF and Windows Media Foundation for video poster frames + duration.
 - **Virtualized date-grouped gallery (`eframe`/`egui` + `glow`):** O(log N) prefix-sum binary search renders only visible rows so 100,000+ items stay smooth. Supports search, date filter, sort toggle, album cards, thumbnail size slider + `Ctrl+scroll`, keyboard navigation, Shift/Ctrl-click, and drag-marquee selection.
