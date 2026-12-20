@@ -1,8 +1,44 @@
-# RustyPhotos
+<p align="center">
+  <img src="crates/rp-app/assets/icon_256.png" alt="RustyPhotos icon" width="72" height="72" />
+</p>
 
-A lightweight native Windows 10/11 desktop app written in Rust that displays your USB-connected Android phone or iPhone gallery like a native phone gallery app: **All Photos**, **All Videos**, **Albums/Folders**, **Favorites** (when exposed by the device), and **Recycle Bin**.
+<h1 align="center">RustyPhotos</h1>
+
+<p align="center">
+  A lightweight native Windows 10/11 desktop app written in Rust that displays your USB-connected Android phone or iPhone gallery like a native phone gallery app: <strong>All Photos</strong>, <strong>All Videos</strong>, <strong>Albums/Folders</strong>, <strong>Favorites</strong> (when exposed by the device), and <strong>Recycle Bin</strong>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ghanenxra/Rusty-Photos/releases/latest">Download latest release</a>
+  ·
+  <a href="#screenshots">Screenshots</a>
+  ·
+  <a href="#build--run">Build &amp; Run</a>
+  ·
+  <a href="docs/DEVICE_NOTES.md">Device Notes</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gallery-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/gallery-light.png" />
+    <img src="docs/screenshots/gallery-dark.png" alt="RustyPhotos gallery view" width="900" />
+  </picture>
+</p>
 
 Browsing and scanning are **read-only** toward the phone; permanent device deletion is strictly gated behind explicit confirmation inside **Recycle Bin**. Zero telemetry, zero network calls, and no Electron or bundled browser.
+
+## Screenshots
+
+| Dark theme | Light theme |
+| :---: | :---: |
+| ![Gallery dark theme](docs/screenshots/gallery-dark.png) | ![Gallery light theme](docs/screenshots/gallery-light.png) |
+| **Selection bar and per-date select** | **Settings (centered cards)** |
+| ![Selection bar and date select](docs/screenshots/selection-dark.png) | ![Settings light theme](docs/screenshots/settings-light.png) |
+
+| Recycle Bin (contextual header, safe local staging) |
+| :---: |
+| <img src="docs/screenshots/recycle-bin-dark.png" alt="Recycle Bin dark theme" width="640" /> |
 
 ## Key Features
 
@@ -12,11 +48,12 @@ Browsing and scanning are **read-only** toward the phone; permanent device delet
   - Optional read-only ADB CLI backend (`devices -l`, `shell find`, `shell stat`, `exec-out cat`).
   - iPhone DCIM browsing via Apple Mobile Device Support + WPD (see [docs/DEVICE_NOTES.md](docs/DEVICE_NOTES.md) for platform limits).
   - Compiling `NetworkTransport` stub behind `DeviceTransport` for future LAN/Wi-Fi mode (M8).
-- **Themes & Fluent UI (v1.1):** Single 48 px toolbar with reusable 32 px controls, embedded Lucide-style SVG vector icons (zero extra crates), runtime `Segoe UI Variable` typography, 2 px accent focus rings, **pitch-dark neutral mode** (`#000000`), and **beige + forest-green light mode** (`#F3EDE2` / `#22543D`).
+- **Soft layered Fluent UI (v1.2):** Borderless tonal hierarchy in both **dark mode** (`#151517` / `#1B1B1E` / `#1F1F23` with muted sage accents) and **warm beige light mode** (`#F2EEE6` / `#FAF8F3` with forest green accents), matching Windows 11 title bar chrome via `DwmSetWindowAttribute`, `140 ms` ease-out transitions, embedded Lucide-style SVG icons, runtime `Segoe UI Variable` typography, rounded `6 px` thumbnails, and contextual headers on Settings and Recycle Bin.
 - **All Photos folder filter (v1.1):** Choose which folders appear in **All Photos** under Settings (plus one-click **Hide messaging apps** and **Include all**); unchecked folders like Telegram Images stay visible in **Albums**.
 - **Recycle Bin & undo (v1.1):** Press `Del` to move items to the local Recycle Bin without touching the phone, `Ctrl+Z` to undo the latest deletion, and confirm **Delete permanently** inside Recycle Bin to remove the file from the connected phone via a dedicated short-lived write session.
 - **Full-gallery folder backup (v1.2):** Under **Settings -> Backup gallery to PC**, choose a folder to copy every photo and video organized into per-app directories (`Camera`, `WhatsApp Images`, `Telegram Images`, etc.) without duplicate `All Photos` or `All Videos` folders. Exports run with high-priority WPD preemption, paused background thumbnails, chunk-level cancellation, and an async folder picker.
-- **Custom app icon (v1.2):** Minimal flat viewfinder icon (pitch black, warm beige, forest green) embedded in both the window/taskbar and Windows `.exe` resource.
+- **Offline cache timeout, calmer zoom & per-date selection (v1.2.1):** Hides cached library data after 15 minutes offline (without deleting local index or thumbnail files), scales photo viewer scroll zoom proportionally for smooth trackpad control, and adds a checkbox chip beside each date header to select or deselect every item from that date in the current folder or view.
+- **Custom app icon (v1.2):** Minimal flat viewfinder icon embedded in both the window/taskbar and Windows `.exe` resource.
 - **Static safety guard:** `crates/rp-transport/tests/read_only_guard.rs` enforces that write/rename/create/set APIs are absent everywhere and `.Delete(` / `GENERIC_WRITE` exist exclusively inside `mtp_wpd.rs::delete_object_permanently`.
 - **WAL SQLite cache & incremental diff:** Fast startup from local cache (`%LOCALAPPDATA%\RustyPhotos\cache\index.db`) with batched transactions and reconnect diffing by `(path, size, modified_at, remote_id)`. Aborted or unplugged scans never wipe unvisited cached rows.
 - **Priority thumbnail pipeline & LRU disk cache:** Bounded background worker pool (`BinaryHeap` priority queue: viewer > visible > prefetch > background). Prefers device-side WPD thumbnails and 128 KB EXIF `IFD1` range reads before full downloads. Uses Windows WIC for HEIC/HEIF and Windows Media Foundation for video poster frames + duration.
@@ -96,9 +133,10 @@ Target check:
 
 ## Verification Notes
 
-- `cargo fmt --all -- --check`: pass
+- `cargo fmt --all -- --check`: pass (local LF)
 - `cargo clippy --workspace --all-targets -- -D warnings`: pass
-- `cargo test --workspace`: 17 passed, 0 failed (includes `read_only_guard`, incremental diff, abort safety, LRU eviction, EXIF orientation, export conflicts, and 100k grid layout).
+- `cargo test --workspace`: 23 passed, 0 failed (includes `read_only_guard`, incremental diff, abort safety, offline expiry boundary, viewer zoom scaling, device `last_seen` touch, LRU eviction, EXIF orientation, export conflicts, per-folder backup, and 100k grid layout).
+- Current `v1.2.1` release binary: `8.21 MB` (`8,613,376` bytes, SHA-256 `09E520C52EC3D2F08D2A7E4F8D41166D91E192B68DB91CDA8897F4564E244102`). Benchmark table above reflects the earlier `v1.0` build host run.
 - Live hardware check (Xiaomi Redmi Y3 over WPD/MTP): **passed** (`6,619` items / `47` albums after dot-folder and WhatsApp sticker filtering, `11.2 s` incremental rescan with `0` changes, `3/3` Camera WPD+EXIF+IFD1+full JPEG decode, Media Foundation MP4 poster+duration, exact local wall-clock timestamps, and graceful WIC `0xC00D5212` message when HEVC Video Extensions are absent). See [docs/DEVICE_NOTES.md](docs/DEVICE_NOTES.md). Not yet tested on Samsung, OnePlus, ADB, or iPhone.
 
 ## License
