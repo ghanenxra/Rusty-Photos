@@ -66,13 +66,12 @@ jobs:
           A lightweight native Rust desktop app to browse photos and videos on a USB-connected Android phone or iPhone in a phone-style gallery.
 
           Highlights:
-          - Windows 11 Fluent-style gallery polish: single 48 px toolbar, 32 px controls, embedded Lucide SVG icons, Segoe UI Variable typography, and 2 px focus rings
-          - Pitch-dark neutral theme (#000000) and warm beige + forest-green light theme (#F3EDE2 / #22543D), all text contrast >= 4.5:1
-          - All Photos folder filter in Settings (hide Telegram / WhatsApp / messaging folders from All Photos while keeping them under Albums)
-          - Recycle Bin workflow: Del moves items to local Recycle Bin, Ctrl+Z undoes latest delete, permanent deletion from phone runs ONLY after confirmation inside Recycle Bin
-          - Live USB detection, background WAL SQLite cache, incremental reconnect rescan, and priority thumbnail pipeline (WPD, EXIF IFD1, WIC HEIC, Media Foundation video posters + duration)
-          - Virtualized date-grouped grid, Albums/Folders with duplicate-name disambiguation, zoom/pan viewer, and multi-select Save to PC export
-          - Verified on real Android hardware (Xiaomi Redmi Y3 over WPD/MTP: 6,619 items / 47 albums, 11.2 s incremental rescan)
+          - Viewer reliability fix: stable media_id tracking and generation cancellation prevent mismatched photos when navigating quickly
+          - Zoom/scroll isolation: Ctrl+scroll and viewer zoom consume wheel events so the background gallery never scrolls unexpectedly
+          - Save/export hang fix: WPD high-priority command preemption, shutdown/chunk cancellation, thumbnail pause during exports, async folder picker, and throttled repaints
+          - Settings -> Backup gallery to PC: copies all media organized by per-app folder (Camera, WhatsApp Images, Telegram Images, etc.) with no duplicate All Photos/All Videos folders
+          - Bespoke minimalist viewfinder app icon embedded in the window title bar, taskbar, and Windows executable
+          - Windows 11 Fluent UI polish with pitch-dark neutral theme, beige + forest-green light theme, embedded Lucide SVG icons, Recycle Bin with Del / Ctrl+Z undo, and All Photos folder filter
 
           Prerequisites:
           - Windows 10/11 (x64)

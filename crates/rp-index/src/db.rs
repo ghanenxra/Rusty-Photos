@@ -444,6 +444,75 @@ impl IndexDb {
         Ok(rows)
     }
 
+    /// Load all active (non-deleted) media rows paired with their album name for per-folder backups.
+    pub fn list_active_with_album(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<(MediaSummary, String)>, IndexError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT m.id, COALESCE(m.album_id, 0), COALESCE(m.taken_at, m.modified_at) AS eff_ts,
+                    m.size, COALESCE(m.width, 0), COALESCE(m.height, 0), COALESCE(m.duration_ms, 0),
+                    m.kind, m.thumb_state, m.is_favorite, m.hash, m.filename, m.remote_id, m.path,
+                    COALESCE(a.name, 'Other'), COALESCE(a.path, '')
+             FROM media m
+             LEFT JOIN albums a ON a.id = m.album_id
+             WHERE m.device_id = ?1 AND m.deleted_at IS NULL
+             ORDER BY COALESCE(a.path, '') ASC, eff_ts DESC",
+        )?;
+        let raw = stmt
+            .query_map(params![device_id], |row| {
+                let summary = MediaSummary {
+                    id: row.get(0)?,
+                    album_id: row.get(1)?,
+                    effective_ts: row.get(2)?,
+                    size: row.get::<_, i64>(3)?.max(0) as u64,
+                    width: row.get::<_, i64>(4)?.max(0) as u32,
+                    height: row.get::<_, i64>(5)?.max(0) as u32,
+                    duration_ms: row.get::<_, i64>(6)?.max(0) as u32,
+                    kind: MediaKind::parse(&row.get::<_, String>(7)?),
+                    thumb_state: ThumbState::from_i64(row.get(8)?),
+                    is_favorite: row.get::<_, i64>(9)? != 0,
+                    hash: Arc::from(row.get::<_, String>(10)?),
+                    filename: Arc::from(row.get::<_, String>(11)?),
+                    remote_id: Arc::from(row.get::<_, String>(12)?),
+                    path: Arc::from(row.get::<_, String>(13)?),
+                };
+                let name: String = row.get(14)?;
+                let path: String = row.get(15)?;
+                Ok((summary, name, path))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Disambiguate duplicate leaf folder names (e.g. WhatsApp Images / Sent vs Telegram / Sent)
+        let mut unique_names: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        for (_, name, path) in &raw {
+            unique_names
+                .entry(name.clone())
+                .or_default()
+                .insert(path.clone());
+        }
+        let out = raw
+            .into_iter()
+            .map(|(summary, name, path)| {
+                let folder = if unique_names.get(&name).is_some_and(|paths| paths.len() > 1) {
+                    let parent = path
+                        .rsplit_once('/')
+                        .and_then(|(p, _)| p.rsplit('/').next())
+                        .filter(|s| !s.is_empty());
+                    match parent {
+                        Some(p) => format!("{p} - {name}"),
+                        None => name,
+                    }
+                } else {
+                    name
+                };
+                (summary, folder)
+            })
+            .collect();
+        Ok(out)
+    }
+
     /// Load albums with cover hashes and counts for a device.
     pub fn list_albums(&self, device_id: &str) -> Result<Vec<Album>, IndexError> {
         let conn = self.lock()?;

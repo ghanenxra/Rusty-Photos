@@ -35,7 +35,7 @@ use crate::components::{
     action_button, dropdown_button, fluent_checkbox, icon_button, search_box, segmented_control,
     size_slider, ButtonVariant,
 };
-use crate::exporter::export_items;
+use crate::exporter::{export_items, export_library_by_folder};
 use crate::grid::{GridLayout, LayoutRow, GRID_GAP};
 use crate::icons::{self, Icon};
 use crate::settings::save_settings;
@@ -57,6 +57,13 @@ pub struct LaunchOptions {
     pub skip_first_run: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickPurpose {
+    ExportSelected,
+    BackupGallery,
+    CacheDir,
+}
+
 enum BackendEvent {
     Connected {
         info: DeviceInfo,
@@ -71,11 +78,16 @@ enum BackendEvent {
     ThumbReady(ThumbResult),
     ViewerLoaded {
         gen: u64,
+        media_id: i64,
         image: Result<(u32, u32, Vec<u8>, u32, u32), String>,
     },
     VideoTempReady {
         gen: u64,
         result: Result<PathBuf, String>,
+    },
+    FolderPicked {
+        purpose: FolderPickPurpose,
+        path: Option<PathBuf>,
     },
     ExportUpdate(ExportProgress),
     ExportFinished(ExportResult),
@@ -88,12 +100,13 @@ enum BackendEvent {
 }
 
 struct ViewerState {
+    media_id: i64,
     index: usize,
     zoom: f32,
     pan: egui::Vec2,
     show_metadata: bool,
     gen: u64,
-    full_texture: Option<TextureHandle>,
+    full_texture: Option<(i64, TextureHandle)>,
     loading_full: bool,
     load_error: Option<String>,
     video_opening: bool,
@@ -694,9 +707,13 @@ impl RustyPhotosApp {
                         self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
                     }
                 }
-                BackendEvent::ViewerLoaded { gen, image } => {
+                BackendEvent::ViewerLoaded {
+                    gen,
+                    media_id,
+                    image,
+                } => {
                     if let Some(viewer) = self.viewer.as_mut() {
-                        if viewer.gen == gen {
+                        if viewer.gen == gen && viewer.media_id == media_id {
                             viewer.loading_full = false;
                             match image {
                                 Ok((w, h, rgba, _, _)) => {
@@ -704,11 +721,12 @@ impl RustyPhotosApp {
                                         [w as usize, h as usize],
                                         &rgba,
                                     );
-                                    viewer.full_texture = Some(ctx.load_texture(
-                                        format!("viewer-{gen}"),
+                                    let tex = ctx.load_texture(
+                                        format!("viewer-{media_id}-{gen}"),
                                         img,
                                         TextureOptions::LINEAR,
-                                    ));
+                                    );
+                                    viewer.full_texture = Some((media_id, tex));
                                     viewer.load_error = None;
                                 }
                                 Err(err) => {
@@ -734,12 +752,30 @@ impl RustyPhotosApp {
                         }
                     }
                 }
+                BackendEvent::FolderPicked { purpose, path } => {
+                    if let Some(dest) = path {
+                        match purpose {
+                            FolderPickPurpose::ExportSelected => self.begin_export_to(dest),
+                            FolderPickPurpose::BackupGallery => self.begin_backup_to(dest),
+                            FolderPickPurpose::CacheDir => {
+                                self.settings.cache_dir = dest;
+                                self.persist_settings();
+                                self.show_toast(
+                                    "Cache folder updated (takes effect on next launch).",
+                                    false,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
                 BackendEvent::ExportUpdate(prog) => {
                     self.export_progress = Some(prog);
                 }
                 BackendEvent::ExportFinished(res) => {
                     self.export_progress = None;
                     self.export_cancel = None;
+                    self.thumb_pool.set_paused(false);
                     let summary = if res.cancelled {
                         format!(
                             "Export cancelled ({} saved, {} skipped).",
@@ -812,8 +848,10 @@ impl RustyPhotosApp {
             self.last_grid_refresh = Instant::now();
             self.reload_from_db();
         }
-        if need_repaint || self.export_progress.is_some() || self.permanent_delete_busy {
+        if need_repaint {
             ctx.request_repaint();
+        } else if self.export_progress.is_some() || self.permanent_delete_busy {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
 
@@ -861,8 +899,10 @@ impl RustyPhotosApp {
         }
         let gen = self.viewer_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let item = self.items[index].clone();
+        let media_id = item.id;
         let has_transport = self.active_transport.is_some();
         self.viewer = Some(ViewerState {
+            media_id,
             index,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
@@ -883,15 +923,44 @@ impl RustyPhotosApp {
                 let tx = self.event_tx.clone();
                 let rid = RemoteId(item.remote_id.to_string());
                 let filename = item.filename.to_string();
+                let gen_ref = Arc::clone(&self.viewer_gen);
                 self.rt.spawn(async move {
-                    let loaded = load_full_image(transport, rid, filename).await;
-                    let _ = tx.send(BackendEvent::ViewerLoaded { gen, image: loaded });
+                    if let Some(loaded) =
+                        load_full_image(transport, rid, filename, gen, gen_ref).await
+                    {
+                        let _ = tx.send(BackendEvent::ViewerLoaded {
+                            gen,
+                            media_id,
+                            image: loaded,
+                        });
+                    }
                 });
             }
         }
     }
 
+    fn spawn_folder_picker(&self, purpose: FolderPickPurpose) {
+        let tx = self.event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("rp-folder-pick".to_string())
+            .spawn(move || {
+                let path = rfd::FileDialog::new().pick_folder();
+                let _ = tx.send(BackendEvent::FolderPicked { purpose, path });
+            });
+    }
+
     fn start_export(&mut self) {
+        if self.active_transport.is_none() {
+            self.show_toast("Connect your phone to export original files.", false, true);
+            return;
+        }
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.spawn_folder_picker(FolderPickPurpose::ExportSelected);
+    }
+
+    fn begin_export_to(&mut self, dest_dir: PathBuf) {
         let Some(transport) = self.active_transport.clone() else {
             self.show_toast("Connect your phone to export original files.", false, true);
             return;
@@ -905,12 +974,10 @@ impl RustyPhotosApp {
         if selected.is_empty() {
             return;
         }
-        let Some(dest_dir) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = Some(Arc::clone(&cancel));
+        self.thumb_pool.set_paused(true);
         let conflict = self.export_conflict;
         let event_tx = self.event_tx.clone();
         let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
@@ -922,8 +989,64 @@ impl RustyPhotosApp {
                 }
             }
         });
+        info!(
+            "Starting export of {} item(s) to {}",
+            selected.len(),
+            dest_dir.display()
+        );
         self.rt.spawn(async move {
             let res = export_items(transport, selected, dest_dir, conflict, cancel, prog_tx).await;
+            let _ = event_tx.send(BackendEvent::ExportFinished(res));
+        });
+    }
+
+    fn begin_backup_to(&mut self, dest_dir: PathBuf) {
+        let Some(transport) = self.active_transport.clone() else {
+            self.show_toast("Connect your phone to back up the library.", false, true);
+            return;
+        };
+        let Some(device_id) = self.active_device_id().map(ToOwned::to_owned) else {
+            self.show_toast("No indexed device to back up.", false, true);
+            return;
+        };
+        let Ok(items_with_folders) = self.db.list_active_with_album(&device_id) else {
+            self.show_toast("Failed to read library list for backup.", false, true);
+            return;
+        };
+        if items_with_folders.is_empty() {
+            self.show_toast("No media items found to back up.", false, false);
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export_cancel = Some(Arc::clone(&cancel));
+        self.thumb_pool.set_paused(true);
+        let event_tx = self.event_tx.clone();
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+        let tx_fwd = event_tx.clone();
+        self.rt.spawn(async move {
+            while let Some(prog) = prog_rx.recv().await {
+                if tx_fwd.send(BackendEvent::ExportUpdate(prog)).is_err() {
+                    break;
+                }
+            }
+        });
+        info!(
+            "Starting full per-folder backup of {} item(s) to {}",
+            items_with_folders.len(),
+            dest_dir.display()
+        );
+        self.rt.spawn(async move {
+            // Skip already-backed-up files so re-running backup copies only new media.
+            let res = export_library_by_folder(
+                transport,
+                items_with_folders,
+                dest_dir,
+                ExportConflict::Skip,
+                cancel,
+                prog_tx,
+            )
+            .await;
             let _ = event_tx.send(BackendEvent::ExportFinished(res));
         });
     }
@@ -946,28 +1069,31 @@ impl RustyPhotosApp {
             return;
         }
 
-        if let Some(viewer_idx) = self.viewer.as_ref().map(|v| v.index) {
+        if let Some(media_id) = self.viewer.as_ref().map(|v| v.media_id) {
+            let resolved_idx = self.items.iter().position(|m| m.id == media_id);
             let len = self.items.len();
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.viewer = None;
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && viewer_idx + 1 < len {
-                self.open_viewer_at(viewer_idx + 1);
-                return;
-            }
-            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_idx > 0 {
-                self.open_viewer_at(viewer_idx - 1);
-                return;
-            }
-            if ctx.input(|i| i.key_pressed(Key::Delete)) && viewer_idx < len {
-                let item = self.items[viewer_idx].clone();
-                if matches!(self.view, GalleryView::RecycleBin) {
-                    self.confirm_permanent_delete = Some(vec![item]);
-                } else {
-                    self.move_items_to_recycle_bin(vec![item.id]);
+            if let Some(viewer_idx) = resolved_idx {
+                if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && viewer_idx + 1 < len {
+                    self.open_viewer_at(viewer_idx + 1);
+                    return;
                 }
-                return;
+                if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_idx > 0 {
+                    self.open_viewer_at(viewer_idx - 1);
+                    return;
+                }
+                if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                    let item = self.items[viewer_idx].clone();
+                    if matches!(self.view, GalleryView::RecycleBin) {
+                        self.confirm_permanent_delete = Some(vec![item]);
+                    } else {
+                        self.move_items_to_recycle_bin(vec![item.id]);
+                    }
+                    return;
+                }
             }
             return;
         }
@@ -1012,12 +1138,23 @@ impl RustyPhotosApp {
 
         let zoom_delta = ctx.input(|i| {
             if i.modifiers.ctrl {
-                i.raw_scroll_delta.y
+                if i.raw_scroll_delta.y.abs() > 0.1 {
+                    i.raw_scroll_delta.y
+                } else {
+                    i.smooth_scroll_delta.y
+                }
             } else {
                 0.0
             }
         });
         if zoom_delta.abs() > 0.1 {
+            // Consume wheel delta so Ctrl+scroll resizes thumbnails without scrolling the gallery.
+            ctx.input_mut(|i| {
+                i.raw_scroll_delta = egui::Vec2::ZERO;
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                i.events
+                    .retain(|ev| !matches!(ev, egui::Event::MouseWheel { .. }));
+            });
             let next = (self.settings.thumb_size_px + zoom_delta * 0.25).clamp(84.0, 300.0);
             if (next - self.settings.thumb_size_px).abs() >= 1.0 {
                 self.settings.thumb_size_px = next;
@@ -1953,8 +2090,10 @@ impl RustyPhotosApp {
         let mut to_enqueue: Vec<(MediaSummary, ThumbPriority)> = Vec::new();
         let mut tile_rects: Vec<(usize, Rect)> = Vec::new();
 
+        let allow_gallery_scroll = self.viewer.is_none() && !ui.ctx().input(|i| i.modifiers.ctrl);
         ScrollArea::vertical()
             .id_salt("main_gallery_scroll")
+            .enable_scrolling(allow_gallery_scroll)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let (origin_rect, bg_resp) = ui.allocate_exact_size(
@@ -2397,6 +2536,40 @@ impl RustyPhotosApp {
             });
             ui.add_space(SPACE_3);
 
+            // Backup whole gallery to PC (organized by folder/app name, never duplicating All Photos/Videos)
+            settings_card(ui, pal, "Backup gallery to PC", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Pick a destination folder to copy every photo and video organized into per-app folders (Camera, WhatsApp Images, Telegram Images, and so on). Duplicate All Photos and All Videos folders are not created.",
+                    )
+                    .font(Palette::regular(FONT_SECONDARY))
+                    .color(pal.text_secondary),
+                );
+                ui.add_space(SPACE_2);
+                let can_backup = self.active_transport.is_some() && self.export_progress.is_none();
+                if action_button(
+                    ui,
+                    pal,
+                    "Backup folders to PC",
+                    Some(Icon::Download),
+                    ButtonVariant::Primary,
+                    can_backup,
+                )
+                .clicked()
+                {
+                    self.spawn_folder_picker(FolderPickPurpose::BackupGallery);
+                }
+                if self.active_transport.is_none() {
+                    ui.add_space(SPACE_1);
+                    ui.label(
+                        RichText::new("Connect your phone over USB to back up originals.")
+                            .font(Palette::regular(FONT_CAPTION))
+                            .color(pal.text_muted),
+                    );
+                }
+            });
+            ui.add_space(SPACE_3);
+
             // Cache & connection card
             settings_card(ui, pal, "Library & Cache", |ui| {
                 ui.label(
@@ -2426,10 +2599,7 @@ impl RustyPhotosApp {
                     )
                     .clicked()
                     {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.settings.cache_dir = dir;
-                            self.persist_settings();
-                        }
+                        self.spawn_folder_picker(FolderPickPurpose::CacheDir);
                     }
                     if action_button(
                         ui,
@@ -2589,12 +2759,16 @@ impl RustyPhotosApp {
     }
 
     fn render_viewer_overlay(&mut self, ctx: &egui::Context) {
-        let Some(viewer_idx) = self.viewer.as_ref().map(|v| v.index) else {
+        let Some(target_media_id) = self.viewer.as_ref().map(|v| v.media_id) else {
             return;
         };
-        if viewer_idx >= self.items.len() {
+        // Always resolve by stable `media_id` so background index refreshes never swap the photo.
+        let Some(viewer_idx) = self.items.iter().position(|m| m.id == target_media_id) else {
             self.viewer = None;
             return;
+        };
+        if let Some(v) = self.viewer.as_mut() {
+            v.index = viewer_idx;
         }
         let item = self.items[viewer_idx].clone();
         let album_name = self
@@ -2779,10 +2953,25 @@ impl RustyPhotosApp {
                     Id::new("viewer_canvas"),
                     Sense::click_and_drag(),
                 );
-                let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-                if canvas_resp.hovered() && scroll_y.abs() > 0.1 {
-                    let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    viewer.zoom = (viewer.zoom * factor).clamp(0.5, 8.0);
+                let scroll_y = ui.input(|i| {
+                    if i.raw_scroll_delta.y.abs() > 0.1 {
+                        i.raw_scroll_delta.y
+                    } else {
+                        i.smooth_scroll_delta.y
+                    }
+                });
+                if scroll_y.abs() > 0.1 {
+                    // Always consume wheel events while viewer is open so background grid never scrolls.
+                    ui.ctx().input_mut(|i| {
+                        i.raw_scroll_delta = egui::Vec2::ZERO;
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                        i.events
+                            .retain(|ev| !matches!(ev, egui::Event::MouseWheel { .. }));
+                    });
+                    if canvas_resp.hovered() {
+                        let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        viewer.zoom = (viewer.zoom * factor).clamp(0.5, 8.0);
+                    }
                 }
                 if canvas_resp.dragged() && viewer.zoom > 1.01 {
                     viewer.pan += canvas_resp.drag_delta();
@@ -2796,9 +2985,12 @@ impl RustyPhotosApp {
                     }
                 }
 
+                // Never draw a full-res texture belonging to a different media_id.
                 let tex = viewer
                     .full_texture
                     .as_ref()
+                    .filter(|(id, _)| *id == item.id)
+                    .map(|(_, t)| t)
                     .or_else(|| self.textures.get(item.hash.as_ref()).map(|(t, _)| t));
                 if let Some(t) = tex {
                     let natural = t.size_vec2();
@@ -3072,6 +3264,7 @@ impl eframe::App for RustyPhotosApp {
         if let Some(cancel) = self.export_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.thumb_pool.set_paused(false);
         for temp in self.temp_video_files.drain(..) {
             let _ = std::fs::remove_file(temp);
         }
@@ -3181,35 +3374,54 @@ async fn load_full_image(
     transport: Arc<dyn DeviceTransport>,
     rid: RemoteId,
     filename: String,
-) -> Result<(u32, u32, Vec<u8>, u32, u32), String> {
-    let mut reader = transport
-        .open_stream(&rid)
-        .await
-        .map_err(|e| e.to_string())?;
+    gen: u64,
+    active_gen: Arc<AtomicU64>,
+) -> Option<Result<(u32, u32, Vec<u8>, u32, u32), String>> {
+    if active_gen.load(Ordering::Relaxed) != gen {
+        return None;
+    }
+    let mut reader = match transport.open_stream(&rid).await {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e.to_string())),
+    };
     let mut raw = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if active_gen.load(Ordering::Relaxed) != gen {
+            return None;
+        }
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e.to_string())),
+        };
         if n == 0 {
             break;
         }
         if raw.len() + n > 64 * 1024 * 1024 {
-            return Err("Image exceeds 64 MB viewer safety limit.".to_string());
+            return Some(Err("Image exceeds 64 MB viewer safety limit.".to_string()));
         }
         raw.extend_from_slice(&buf[..n]);
     }
+    if active_gen.load(Ordering::Relaxed) != gen {
+        return None;
+    }
     let fmt = rp_core::classify_extension(&filename);
     if fmt.is_some_and(|f| f.requires_wic()) {
-        let f = rp_thumbs::windows_codecs::decode_with_wic(&raw).map_err(|e| e.to_string())?;
-        return Ok((f.width, f.height, f.rgba, f.width, f.height));
-    }
-    decode_bytes_to_rgba(&raw, None, 2560)
-        .map(|d| (d.width, d.height, d.rgba, d.source_width, d.source_height))
-        .or_else(|_| {
+        return Some(
             rp_thumbs::windows_codecs::decode_with_wic(&raw)
                 .map(|f| (f.width, f.height, f.rgba, f.width, f.height))
-        })
-        .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string()),
+        );
+    }
+    Some(
+        decode_bytes_to_rgba(&raw, None, 2560)
+            .map(|d| (d.width, d.height, d.rgba, d.source_width, d.source_height))
+            .or_else(|_| {
+                rp_thumbs::windows_codecs::decode_with_wic(&raw)
+                    .map(|f| (f.width, f.height, f.rgba, f.width, f.height))
+            })
+            .map_err(|e| e.to_string()),
+    )
 }
 
 async fn stage_video_temp(

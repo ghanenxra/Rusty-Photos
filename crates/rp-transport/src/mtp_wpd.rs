@@ -190,7 +190,8 @@ impl DeviceTransport for WpdTransport {
 mod windows_wpd {
     use std::collections::VecDeque;
     use std::ops::Range;
-    use std::sync::mpsc as std_mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
 
     use bytes::Bytes;
@@ -231,9 +232,26 @@ mod windows_wpd {
         "whatsapp backup excluded stickers",
     ];
 
+    struct CommandQueue {
+        high: VecDeque<Command>,
+        normal: VecDeque<Command>,
+        closed: bool,
+    }
+
     #[derive(Debug)]
     pub struct WpdWorker {
-        tx: std_mpsc::Sender<Command>,
+        queue: Arc<(Mutex<CommandQueue>, Condvar)>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Debug for CommandQueue {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CommandQueue")
+                .field("high", &self.high.len())
+                .field("normal", &self.normal.len())
+                .field("closed", &self.closed)
+                .finish()
+        }
     }
 
     enum Command {
@@ -265,24 +283,54 @@ mod windows_wpd {
 
     impl WpdWorker {
         pub fn spawn(wpd_id: String) -> Self {
-            let (tx, rx) = std_mpsc::channel::<Command>();
+            let queue = Arc::new((
+                Mutex::new(CommandQueue {
+                    high: VecDeque::new(),
+                    normal: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let q = Arc::clone(&queue);
+            let sd = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name("rp-wpd-sta".to_string())
-                .spawn(move || run_sta_loop(wpd_id, rx))
+                .spawn(move || run_sta_loop(wpd_id, q, sd))
                 .expect("spawn WPD STA thread");
-            Self { tx }
+            Self { queue, shutdown }
+        }
+
+        fn send_normal(&self, cmd: Command) -> Result<(), TransportError> {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().map_err(|_| TransportError::Disconnected)?;
+            if q.closed {
+                return Err(TransportError::Disconnected);
+            }
+            q.normal.push_back(cmd);
+            cvar.notify_one();
+            Ok(())
+        }
+
+        fn send_high(&self, cmd: Command) -> Result<(), TransportError> {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().map_err(|_| TransportError::Disconnected)?;
+            if q.closed {
+                return Err(TransportError::Disconnected);
+            }
+            q.high.push_back(cmd);
+            cvar.notify_one();
+            Ok(())
         }
 
         pub async fn connect(&self) -> Result<DeviceKind, TransportError> {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(Command::Connect { reply })
-                .map_err(|_| TransportError::Disconnected)?;
+            self.send_high(Command::Connect { reply })?;
             rx.await.map_err(|_| TransportError::Disconnected)?
         }
 
         pub fn start_listing(&self, out: mpsc::Sender<Result<RemoteEntry, TransportError>>) {
-            let _ = self.tx.send(Command::ListMedia { out });
+            let _ = self.send_normal(Command::ListMedia { out });
         }
 
         pub async fn read_thumbnail(
@@ -290,9 +338,7 @@ mod windows_wpd {
             object_id: String,
         ) -> Result<Option<Vec<u8>>, TransportError> {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(Command::ReadThumbnail { object_id, reply })
-                .map_err(|_| TransportError::Disconnected)?;
+            self.send_normal(Command::ReadThumbnail { object_id, reply })?;
             rx.await.map_err(|_| TransportError::Disconnected)?
         }
 
@@ -302,13 +348,11 @@ mod windows_wpd {
             range: Range<u64>,
         ) -> Result<Bytes, TransportError> {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(Command::ReadRange {
-                    object_id,
-                    range,
-                    reply,
-                })
-                .map_err(|_| TransportError::Disconnected)?;
+            self.send_normal(Command::ReadRange {
+                object_id,
+                range,
+                reply,
+            })?;
             rx.await.map_err(|_| TransportError::Disconnected)?
         }
 
@@ -318,22 +362,31 @@ mod windows_wpd {
             writer: DuplexStream,
         ) -> Result<(), TransportError> {
             let (started, rx) = oneshot::channel();
-            self.tx
-                .send(Command::StreamObject {
-                    object_id,
-                    writer,
-                    started,
-                })
-                .map_err(|_| TransportError::Disconnected)?;
+            self.send_high(Command::StreamObject {
+                object_id,
+                writer,
+                started,
+            })?;
             rx.await.map_err(|_| TransportError::Disconnected)?
         }
 
         pub async fn delete_object(&self, object_id: String) -> Result<(), TransportError> {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(Command::DeleteObject { object_id, reply })
-                .map_err(|_| TransportError::Disconnected)?;
+            self.send_high(Command::DeleteObject { object_id, reply })?;
             rx.await.map_err(|_| TransportError::Disconnected)?
+        }
+    }
+
+    impl Drop for WpdWorker {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let (lock, cvar) = &*self.queue;
+            if let Ok(mut q) = lock.lock() {
+                q.closed = true;
+                q.high.clear();
+                q.normal.clear();
+                cvar.notify_all();
+            }
         }
     }
 
@@ -475,76 +528,162 @@ mod windows_wpd {
         }
     }
 
-    fn run_sta_loop(wpd_id: String, rx: std_mpsc::Receiver<Command>) {
+    fn run_sta_loop(
+        wpd_id: String,
+        queue: Arc<(Mutex<CommandQueue>, Condvar)>,
+        shutdown: Arc<AtomicBool>,
+    ) {
         let _com = ComGuard::init_sta();
+        let stream_rt = tokio::runtime::Builder::new_current_thread().build().ok();
         let mut session: Option<Session> = None;
 
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                Command::Connect { reply } => {
-                    let res = open_session(&wpd_id);
-                    match res {
-                        Ok(s) => {
-                            let kind = s.kind;
-                            session = Some(s);
-                            let _ = reply.send(Ok(kind));
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+        loop {
+            let cmd = {
+                let (lock, cvar) = &*queue;
+                let Ok(mut q) = lock.lock() else {
+                    break;
+                };
+                while q.high.is_empty() && q.normal.is_empty() && !q.closed {
+                    let Ok(guard) = cvar.wait(q) else {
+                        return;
+                    };
+                    q = guard;
+                }
+                if q.closed && q.high.is_empty() && q.normal.is_empty() {
+                    break;
+                }
+                if let Some(hi) = q.high.pop_front() {
+                    hi
+                } else if let Some(lo) = q.normal.pop_front() {
+                    lo
+                } else {
+                    continue;
+                }
+            };
+
+            execute_command(
+                cmd,
+                &wpd_id,
+                &mut session,
+                &queue,
+                &shutdown,
+                stream_rt.as_ref(),
+            );
+        }
+    }
+
+    fn drain_high_priority(
+        wpd_id: &str,
+        session: &mut Option<Session>,
+        queue: &Arc<(Mutex<CommandQueue>, Condvar)>,
+        shutdown: &Arc<AtomicBool>,
+        stream_rt: Option<&tokio::runtime::Runtime>,
+    ) {
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            let next = {
+                let (lock, _) = &**queue;
+                lock.lock().ok().and_then(|mut q| q.high.pop_front())
+            };
+            let Some(cmd) = next else {
+                break;
+            };
+            execute_command(cmd, wpd_id, session, queue, shutdown, stream_rt);
+        }
+    }
+
+    fn execute_command(
+        cmd: Command,
+        wpd_id: &str,
+        session: &mut Option<Session>,
+        queue: &Arc<(Mutex<CommandQueue>, Condvar)>,
+        shutdown: &Arc<AtomicBool>,
+        stream_rt: Option<&tokio::runtime::Runtime>,
+    ) {
+        match cmd {
+            Command::Connect { reply } => {
+                let res = open_session(wpd_id);
+                match res {
+                    Ok(s) => {
+                        let kind = s.kind;
+                        *session = Some(s);
+                        let _ = reply.send(Ok(kind));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
-                Command::ListMedia { out } => {
-                    let Some(sess) = session.as_ref() else {
-                        let _ = out.blocking_send(Err(TransportError::Disconnected));
-                        continue;
-                    };
-                    if let Err(e) = enumerate_all_media(sess, &out) {
-                        let _ = out.blocking_send(Err(e));
+            }
+            Command::ListMedia { out } => {
+                let Some(sess_ref) = session.as_ref() else {
+                    let _ = out.blocking_send(Err(TransportError::Disconnected));
+                    return;
+                };
+                let scan_clone = Session {
+                    _device: sess_ref._device.clone(),
+                    content: sess_ref.content.clone(),
+                    properties: sess_ref.properties.clone(),
+                    resources: sess_ref.resources.clone(),
+                    read_keys: sess_ref.read_keys.clone(),
+                    kind: sess_ref.kind,
+                };
+                if let Err(e) = enumerate_all_media(
+                    &scan_clone,
+                    wpd_id,
+                    session,
+                    queue,
+                    shutdown,
+                    stream_rt,
+                    &out,
+                ) {
+                    let _ = out.blocking_send(Err(e));
+                }
+            }
+            Command::ReadThumbnail { object_id, reply } => {
+                let res = match session.as_ref() {
+                    Some(sess) => read_object_thumbnail(sess, &object_id, shutdown),
+                    None => Err(TransportError::Disconnected),
+                };
+                let _ = reply.send(res);
+            }
+            Command::ReadRange {
+                object_id,
+                range,
+                reply,
+            } => {
+                let res = match session.as_ref() {
+                    Some(sess) => read_object_range(sess, &object_id, range, shutdown),
+                    None => Err(TransportError::Disconnected),
+                };
+                let _ = reply.send(res);
+            }
+            Command::StreamObject {
+                object_id,
+                mut writer,
+                started,
+            } => {
+                let Some(sess) = session.as_ref() else {
+                    let _ = started.send(Err(TransportError::Disconnected));
+                    return;
+                };
+                let opened = open_default_stream(sess, &object_id);
+                match opened {
+                    Ok((stream, optimal)) => {
+                        let _ = started.send(Ok(()));
+                        if let Some(rt) = stream_rt {
+                            pump_stream(stream, optimal, &mut writer, rt, shutdown);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = started.send(Err(e));
                     }
                 }
-                Command::ReadThumbnail { object_id, reply } => {
-                    let res = match session.as_ref() {
-                        Some(sess) => read_object_thumbnail(sess, &object_id),
-                        None => Err(TransportError::Disconnected),
-                    };
-                    let _ = reply.send(res);
-                }
-                Command::ReadRange {
-                    object_id,
-                    range,
-                    reply,
-                } => {
-                    let res = match session.as_ref() {
-                        Some(sess) => read_object_range(sess, &object_id, range),
-                        None => Err(TransportError::Disconnected),
-                    };
-                    let _ = reply.send(res);
-                }
-                Command::StreamObject {
-                    object_id,
-                    mut writer,
-                    started,
-                } => {
-                    let Some(sess) = session.as_ref() else {
-                        let _ = started.send(Err(TransportError::Disconnected));
-                        continue;
-                    };
-                    let opened = open_default_stream(sess, &object_id);
-                    match opened {
-                        Ok((stream, optimal)) => {
-                            let _ = started.send(Ok(()));
-                            pump_stream(stream, optimal, &mut writer);
-                        }
-                        Err(e) => {
-                            let _ = started.send(Err(e));
-                        }
-                    }
-                }
-                Command::DeleteObject { object_id, reply } => {
-                    let res = delete_object_permanently(&wpd_id, &object_id);
-                    let _ = reply.send(res);
-                }
+            }
+            Command::DeleteObject { object_id, reply } => {
+                let res = delete_object_permanently(wpd_id, &object_id);
+                let _ = reply.send(res);
             }
         }
     }
@@ -558,7 +697,7 @@ mod windows_wpd {
             let app_name = to_wide("RustyPhotos");
             let _ = client.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 2);
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
             let _ = client.SetUnsignedIntegerValue(
                 &WPD_CLIENT_DESIRED_ACCESS,
@@ -616,7 +755,7 @@ mod windows_wpd {
             let app_name = to_wide("RustyPhotos");
             let _ = client.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 2);
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
             // Enforce read-only access at the Windows Portable Devices boundary.
             // Note: WPD_CLIENT_DESIRED_ACCESS takes Win32 GENERIC_* flags (not STGM_READ = 0).
@@ -673,16 +812,22 @@ mod windows_wpd {
 
     fn enumerate_all_media(
         sess: &Session,
+        wpd_id: &str,
+        live_session: &mut Option<Session>,
+        queue: &Arc<(Mutex<CommandQueue>, Condvar)>,
+        shutdown: &Arc<AtomicBool>,
+        stream_rt: Option<&tokio::runtime::Runtime>,
         out: &mpsc::Sender<Result<RemoteEntry, TransportError>>,
     ) -> Result<(), TransportError> {
-        let mut queue = VecDeque::new();
-        queue.push_back((WPD_DEVICE_OBJECT_ID.to_string(), String::new()));
+        let mut queue_dirs = VecDeque::new();
+        queue_dirs.push_back((WPD_DEVICE_OBJECT_ID.to_string(), String::new()));
 
         let mut discovered = 0u64;
-        while let Some((parent_id, parent_path)) = queue.pop_front() {
-            if out.is_closed() {
+        while let Some((parent_id, parent_path)) = queue_dirs.pop_front() {
+            if out.is_closed() || shutdown.load(Ordering::Relaxed) {
                 break;
             }
+            drain_high_priority(wpd_id, live_session, queue, shutdown, stream_rt);
             let wide_parent = to_wide(&parent_id);
             let enum_ids = match unsafe {
                 sess.content
@@ -701,6 +846,10 @@ mod windows_wpd {
 
             let mut batch = [PWSTR::null(); 64];
             loop {
+                if out.is_closed() || shutdown.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                drain_high_priority(wpd_id, live_session, queue, shutdown, stream_rt);
                 let mut fetched: u32 = 0;
                 let hr = unsafe { enum_ids.Next(&mut batch, &mut fetched) };
                 if fetched == 0 {
@@ -722,7 +871,8 @@ mod windows_wpd {
                         CoTaskMemFree(Some(raw.0 as *const _));
                     }
 
-                    if let Some(item) = inspect_object(sess, &obj_id, &parent_path, &mut queue) {
+                    if let Some(item) = inspect_object(sess, &obj_id, &parent_path, &mut queue_dirs)
+                    {
                         discovered += 1;
                         if out.blocking_send(Ok(item)).is_err() {
                             return Ok(());
@@ -826,6 +976,7 @@ mod windows_wpd {
     fn read_object_thumbnail(
         sess: &Session,
         object_id: &str,
+        shutdown: &AtomicBool,
     ) -> Result<Option<Vec<u8>>, TransportError> {
         let wide_id = to_wide(object_id);
         let mut optimal: u32 = 0;
@@ -849,7 +1000,11 @@ mod windows_wpd {
         let Some(stream) = out_stream else {
             return Ok(None);
         };
-        let bytes = read_istream_all(&stream, optimal.clamp(16 * 1024, 256 * 1024) as usize)?;
+        let bytes = read_istream_all(
+            &stream,
+            optimal.clamp(16 * 1024, 256 * 1024) as usize,
+            shutdown,
+        )?;
         if bytes.is_empty() {
             Ok(None)
         } else {
@@ -861,6 +1016,7 @@ mod windows_wpd {
         sess: &Session,
         object_id: &str,
         range: Range<u64>,
+        shutdown: &AtomicBool,
     ) -> Result<Bytes, TransportError> {
         if range.end <= range.start {
             return Ok(Bytes::new());
@@ -874,7 +1030,7 @@ mod windows_wpd {
                 if seek_res.is_err() {
                     let mut left = range.start;
                     let mut discard = vec![0u8; chunk_sz];
-                    while left > 0 {
+                    while left > 0 && !shutdown.load(Ordering::Relaxed) {
                         let req = (left as usize).min(discard.len()) as u32;
                         let mut read = 0u32;
                         let _ = stream.Read(discard.as_mut_ptr() as *mut _, req, Some(&mut read));
@@ -887,7 +1043,7 @@ mod windows_wpd {
             }
             let mut out = Vec::with_capacity(wanted.min(256 * 1024));
             let mut buf = vec![0u8; chunk_sz.min(wanted)];
-            while out.len() < wanted {
+            while out.len() < wanted && !shutdown.load(Ordering::Relaxed) {
                 let req = (wanted - out.len()).min(buf.len()) as u32;
                 let mut read = 0u32;
                 let hr = stream.Read(buf.as_mut_ptr() as *mut _, req, Some(&mut read));
@@ -922,14 +1078,19 @@ mod windows_wpd {
         Ok((stream, optimal))
     }
 
-    fn pump_stream(stream: IStream, optimal: u32, writer: &mut DuplexStream) {
+    fn pump_stream(
+        stream: IStream,
+        optimal: u32,
+        writer: &mut DuplexStream,
+        rt: &tokio::runtime::Runtime,
+        shutdown: &AtomicBool,
+    ) {
         let chunk_sz = optimal.clamp(64 * 1024, 512 * 1024) as usize;
         let mut buf = vec![0u8; chunk_sz];
-        let rt = tokio::runtime::Builder::new_current_thread().build().ok();
-        let Some(rt) = rt else {
-            return;
-        };
         loop {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             let mut read = 0u32;
             let hr = unsafe {
                 stream.Read(
@@ -954,10 +1115,17 @@ mod windows_wpd {
         let _ = rt.block_on(writer.shutdown());
     }
 
-    fn read_istream_all(stream: &IStream, chunk_sz: usize) -> Result<Vec<u8>, TransportError> {
+    fn read_istream_all(
+        stream: &IStream,
+        chunk_sz: usize,
+        shutdown: &AtomicBool,
+    ) -> Result<Vec<u8>, TransportError> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; chunk_sz];
         loop {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             let mut read = 0u32;
             let hr = unsafe {
                 stream.Read(

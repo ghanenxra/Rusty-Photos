@@ -82,11 +82,15 @@ fn main() -> Result<()> {
     }
 
     let settings = load_settings(&base_dir);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RustyPhotos")
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([720.0, 480.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RustyPhotos")
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([720.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -121,6 +125,17 @@ fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
 fn parse_str_flag(args: &[String], flag: &str) -> Option<String> {
     let pos = args.iter().position(|a| a == flag)?;
     args.get(pos + 1).cloned()
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let png = include_bytes!("../assets/icon_256.png");
+    let img = image::load_from_memory(png).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn run_headless_stress_bench(rt: &tokio::runtime::Runtime, count: usize) -> Result<()> {

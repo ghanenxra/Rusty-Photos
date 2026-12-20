@@ -84,6 +84,7 @@ pub struct ThumbPool {
     seq: AtomicU64,
     generated_count: Arc<AtomicU64>,
     started_at: Instant,
+    paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -122,6 +123,7 @@ impl ThumbPool {
         ));
         let transport: Arc<Mutex<Option<Arc<dyn DeviceTransport>>>> = Arc::new(Mutex::new(None));
         let generated_count = Arc::new(AtomicU64::new(0));
+        let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let started_at = Instant::now();
 
@@ -134,6 +136,7 @@ impl ThumbPool {
             let h = rt.clone();
             let tx = result_tx.clone();
             let gen_cnt = Arc::clone(&generated_count);
+            let paused_flag = Arc::clone(&paused);
             let stop_flag = Arc::clone(&stop);
             let handle = thread::Builder::new()
                 .name(format!("rp-thumb-{idx}"))
@@ -147,6 +150,7 @@ impl ThumbPool {
                         tx,
                         decode_edge_px,
                         gen_cnt,
+                        paused_flag,
                         stop_flag,
                         started_at,
                     );
@@ -161,8 +165,18 @@ impl ThumbPool {
             seq: AtomicU64::new(0),
             generated_count,
             started_at,
+            paused,
             stop,
             workers,
+        }
+    }
+
+    /// Pause or resume background thumbnail work so USB MTP bandwidth stays dedicated to saves/backups.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, AtomicOrdering::Relaxed);
+        if !paused {
+            let (_, cvar) = &*self.queue;
+            cvar.notify_all();
         }
     }
 
@@ -237,6 +251,7 @@ fn worker_loop(
     result_tx: mpsc::UnboundedSender<ThumbResult>,
     decode_edge_px: u32,
     generated_count: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     started_at: Instant,
 ) {
@@ -246,7 +261,10 @@ fn worker_loop(
             let Ok(mut state) = lock.lock() else {
                 break;
             };
-            while state.heap.is_empty() && !state.shutdown && !stop.load(AtomicOrdering::Relaxed) {
+            while (state.heap.is_empty() || paused.load(AtomicOrdering::Relaxed))
+                && !state.shutdown
+                && !stop.load(AtomicOrdering::Relaxed)
+            {
                 let Ok(guard) = cvar.wait(state) else {
                     return;
                 };
