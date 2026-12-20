@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rp-core",
+    "crates/rp-transport",
+    "crates/rp-index",
+    "crates/rp-thumbs",
+    "crates/rp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+rp-core = { path = "crates/rp-core" }
+rp-transport = { path = "crates/rp-transport" }
+rp-index = { path = "crates/rp-index" }
+rp-thumbs = { path = "crates/rp-thumbs" }
+
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui = "0.31"
+fast_image_resize = "5"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+kamadak-exif = "0.6"
+rfd = "0.15"
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "process", "fs"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "time"] }
+
+[workspace.dependencies.windows]
+version = "0.59"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_PortableDevices",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "allow", priority = -1 }
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+
+[profile.release-size]
+inherits = "release"
+opt-level = "z"

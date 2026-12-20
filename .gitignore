@@ -1,0 +1,23 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+/dist
+
+# Python virtual environment
+.venv/
+__pycache__/
+
+# Local runtime state and caches
+*.log
+*.db
+*.db-wal
+*.db-shm
+/cache
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
