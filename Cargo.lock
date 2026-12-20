@@ -2604,6 +2604,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
  "rfd",
  "rp-core",
  "rp-index",

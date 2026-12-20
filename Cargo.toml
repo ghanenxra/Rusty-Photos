@@ -49,6 +49,7 @@ features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_PortableDevices",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",

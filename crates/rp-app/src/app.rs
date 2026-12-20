@@ -32,8 +32,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::components::{
-    action_button, dropdown_button, fluent_checkbox, icon_button, search_box, segmented_control,
-    size_slider, ButtonVariant,
+    action_button, dropdown_button, dropdown_width, fluent_checkbox, icon_button, search_box,
+    segmented_control, size_slider, ButtonVariant,
 };
 use crate::exporter::{export_items, export_library_by_folder};
 use crate::grid::{GridLayout, LayoutRow, GRID_GAP};
@@ -41,8 +41,9 @@ use crate::icons::{self, Icon};
 use crate::settings::save_settings;
 use crate::theme::{
     Palette, ALBUM_CARD_W, CONTROL_H, FOCUS_RING_W, FONT_BODY, FONT_CAPTION, FONT_SECONDARY,
-    FONT_SECTION, FONT_TITLE, ICON_SIZE, INSPECTOR_W, RADIUS_CARD, RADIUS_CONTROL, RADIUS_THUMB,
-    SECTION_HEADER_H, SIDEBAR_W, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TOOLBAR_H,
+    FONT_SECTION, FONT_TITLE, ICON_SIZE, INSPECTOR_W, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    RADIUS_THUMB, SECTION_HEADER_H, SETTINGS_MAX_W, SIDEBAR_W, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    SPACE_5, SPACE_6, TOOLBAR_H, TRANSITION_SECS,
 };
 
 const MAX_GPU_TEXTURES: usize = 240;
@@ -55,6 +56,9 @@ pub struct LaunchOptions {
     pub scale_override: Option<f32>,
     pub initial_view: Option<GalleryView>,
     pub skip_first_run: bool,
+    pub select_first: bool,
+    pub open_dropdown_dates: bool,
+    pub seed_bin: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +190,10 @@ pub struct RustyPhotosApp {
     temp_video_files: Vec<PathBuf>,
     scale_override: Option<f32>,
     applied_scale: bool,
+    chrome_dark_applied: Option<bool>,
+    pending_select_first: bool,
+    pending_open_dates_dropdown: bool,
+    pending_seed_bin: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +354,10 @@ impl RustyPhotosApp {
             temp_video_files: Vec::new(),
             scale_override: launch.scale_override,
             applied_scale: false,
+            chrome_dark_applied: None,
+            pending_select_first: launch.select_first,
+            pending_open_dates_dropdown: launch.open_dropdown_dates,
+            pending_seed_bin: launch.seed_bin,
         };
 
         if let Some(count) = launch.mock_count {
@@ -662,7 +674,36 @@ impl RustyPhotosApp {
                     self.last_progress = Some(prog.clone());
                     if done {
                         self.device_state = DeviceState::Ready;
-                        need_db_refresh = true;
+                        if self.pending_seed_bin > 0 && self.bin_count == 0 {
+                            let n = self.pending_seed_bin;
+                            self.pending_seed_bin = 0;
+                            if let Some(dev) = self.active_device_id().map(ToOwned::to_owned) {
+                                if let Ok(all) = self.db.query_summaries(
+                                    &dev,
+                                    &MediaFilter::default(),
+                                    self.settings.sort_order,
+                                ) {
+                                    let ids: Vec<i64> =
+                                        all.into_iter().take(n).map(|m| m.id).collect();
+                                    if !ids.is_empty() {
+                                        let now = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0);
+                                        let _ = self.db.move_to_recycle_bin(&ids, now);
+                                        let _ = self.db.refresh_albums(&dev);
+                                        self.undo_stack.push(ids);
+                                    }
+                                }
+                            }
+                        }
+                        self.reload_from_db();
+                        if self.pending_select_first && !self.items.is_empty() {
+                            self.pending_select_first = false;
+                            self.selected_ids.insert(self.items[0].id);
+                            self.focused_index = Some(0);
+                        }
+                        need_db_refresh = false;
                     } else if prog.aborted {
                         self.device_state = DeviceState::Disconnected;
                         need_db_refresh = true;
@@ -1194,7 +1235,7 @@ impl RustyPhotosApp {
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_4 as i8)),
             )
             .show(ctx, |ui| {
@@ -1278,10 +1319,10 @@ impl RustyPhotosApp {
                     ui.label(
                         RichText::new("Folders")
                             .font(Palette::semibold(FONT_CAPTION))
-                            .color(pal.text_muted),
+                            .color(pal.text_caption),
                     );
                     ui.add_space(SPACE_1);
-                    let footer_reserve = 136.0_f32;
+                    let footer_reserve = 128.0_f32;
                     let list_h = (ui.available_height() - footer_reserve).max(0.0);
                     if list_h >= CONTROL_H {
                         let slot = Rect::from_min_size(
@@ -1328,13 +1369,6 @@ impl RustyPhotosApp {
                         self.view = GalleryView::Settings;
                         self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
                     }
-                    ui.add_space(SPACE_1);
-                    let line_y = ui.cursor().top();
-                    let line_rect = Rect::from_min_size(
-                        pos2(ui.max_rect().left(), line_y),
-                        vec2(ui.available_width(), 1.0),
-                    );
-                    ui.painter().rect_filled(line_rect, 0.0, pal.border);
                     ui.add_space(SPACE_2);
                 });
             });
@@ -1347,7 +1381,7 @@ impl RustyPhotosApp {
                 "No phone".to_string(),
                 "Connect over USB".to_string(),
                 Icon::Usb,
-                pal.text_muted,
+                pal.text_caption,
             ),
             DeviceState::Connecting => (
                 "Connecting...".to_string(),
@@ -1388,14 +1422,15 @@ impl RustyPhotosApp {
                 "Device error".to_string(),
                 "Check USB cable".to_string(),
                 Icon::Warning,
-                pal.destructive,
+                pal.destructive_text,
             ),
         };
 
         egui::Frame::NONE
-            .fill(pal.surface)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+            .fill(pal.card)
+            .shadow(pal.card_elevation())
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
             .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1412,7 +1447,7 @@ impl RustyPhotosApp {
                         ui.label(
                             RichText::new(sub)
                                 .font(Palette::regular(FONT_CAPTION))
-                                .color(pal.text_muted),
+                                .color(pal.text_caption),
                         );
                     });
                 });
@@ -1430,44 +1465,56 @@ impl RustyPhotosApp {
         let pal = self.palette;
         let desired = vec2(ui.available_width(), CONTROL_H);
         let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-        let bg = if active {
-            pal.accent_soft
-        } else if resp.is_pointer_button_down_on() {
-            pal.surface_active
-        } else if resp.hovered() {
-            pal.surface_hover
-        } else {
-            Color32::TRANSPARENT
-        };
+        let id = resp.id;
+        let ease = |raw: f32| 1.0 - (1.0 - raw).powi(3);
+        let act = ease(
+            ui.ctx()
+                .animate_bool_with_time(id.with("a"), active, TRANSITION_SECS),
+        );
+        let hov = ease(ui.ctx().animate_bool_with_time(
+            id.with("h"),
+            !active && resp.hovered(),
+            TRANSITION_SECS,
+        ));
+        let prs = ease(ui.ctx().animate_bool_with_time(
+            id.with("p"),
+            resp.is_pointer_button_down_on(),
+            TRANSITION_SECS,
+        ));
+
+        let idle_bg = Palette::lerp_color(Color32::TRANSPARENT, pal.hover, hov);
+        let bg = Palette::lerp_color(idle_bg, pal.selected, act.max(prs));
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL as u8), bg);
-        if active {
+
+        if act > 0.01 {
+            let bar_h = 16.0 * act;
+            let bar_rect =
+                Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, bar_h));
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(2), pal.accent);
+        }
+
+        if resp.has_focus() {
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(RADIUS_CONTROL as u8),
-                Stroke::new(1.0_f32, pal.accent),
+                Stroke::new(1.0_f32, pal.focus_hairline),
                 egui::StrokeKind::Inside,
             );
-        } else if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(RADIUS_CONTROL as u8),
+                rect.expand(1.5),
+                CornerRadius::same((RADIUS_CONTROL + 1.5) as u8),
                 Stroke::new(FOCUS_RING_W, pal.accent),
                 egui::StrokeKind::Outside,
             );
         }
+
         let icon_rect = Rect::from_center_size(
             pos2(rect.left() + SPACE_3 + 4.0, rect.center().y),
             vec2(ICON_SIZE, ICON_SIZE),
         );
-        let fg = if active {
-            pal.accent
-        } else if resp.hovered() {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        let text_color = if active { pal.text_primary } else { fg };
+        let fg = Palette::lerp_color(pal.text_secondary, pal.text_primary, act.max(hov));
         icons::paint(ui.painter(), icon_rect, icon, fg);
         ui.painter().text(
             pos2(rect.left() + 34.0, rect.center().y),
@@ -1478,7 +1525,7 @@ impl RustyPhotosApp {
             } else {
                 Palette::regular(FONT_BODY)
             },
-            text_color,
+            fg,
         );
         if let Some(n) = count {
             ui.painter().text(
@@ -1486,29 +1533,87 @@ impl RustyPhotosApp {
                 Align2::RIGHT_CENTER,
                 n.to_string(),
                 Palette::regular(FONT_CAPTION),
-                pal.text_muted,
+                pal.text_caption,
             );
         }
         resp.clicked()
     }
 
-    /// Single 48 px Fluent toolbar row:
-    /// Left: SegmentedControl (`All` / `Photos` / `Videos`).
-    /// Center: SearchBox (grows up to 280 px).
-    /// Right: Date dropdown, Sort dropdown, SizeSlider (no text label), Rescan icon button.
+    /// Contextual borderless 52 px top header:
+    /// - Gallery pages: SegmentedControl, SearchBox, date/sort dropdowns, SizeSlider, Refresh.
+    /// - Recycle Bin: page title left, Undo / Empty bin right (no filters).
+    /// - Settings: page title left (no filters).
     fn render_toolbar(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
+        let is_settings = matches!(self.view, GalleryView::Settings);
+        let is_bin = matches!(self.view, GalleryView::RecycleBin);
+        let force_dates = self.pending_open_dates_dropdown;
+        self.pending_open_dates_dropdown = false;
+
         egui::TopBottomPanel::top("rp_toolbar")
             .exact_height(TOOLBAR_H)
             .frame(
                 egui::Frame::NONE
-                    .fill(pal.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .fill(pal.bg)
+                    .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+
+                    if is_settings {
+                        ui.label(
+                            RichText::new(EN.nav_settings)
+                                .font(Palette::semibold(FONT_TITLE))
+                                .color(pal.text_primary),
+                        );
+                        return;
+                    }
+
+                    if is_bin {
+                        ui.label(
+                            RichText::new(EN.nav_recycle_bin)
+                                .font(Palette::semibold(FONT_TITLE))
+                                .color(pal.text_primary),
+                        );
+                        if !self.items.is_empty() {
+                            ui.add_space(SPACE_1);
+                            ui.label(
+                                RichText::new(format!("{} items", self.items.len()))
+                                    .font(Palette::regular(FONT_SECONDARY))
+                                    .color(pal.text_caption),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_empty_bin,
+                                Some(Icon::Trash),
+                                ButtonVariant::Destructive,
+                                !self.items.is_empty() && !self.permanent_delete_busy,
+                            )
+                            .clicked()
+                            {
+                                self.confirm_permanent_delete = Some(self.items.clone());
+                            }
+                            if action_button(
+                                ui,
+                                pal,
+                                EN.action_undo,
+                                Some(Icon::Undo),
+                                ButtonVariant::Secondary,
+                                !self.undo_stack.is_empty() || !self.items.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                self.undo_last_delete();
+                            }
+                        });
+                        return;
+                    }
 
                     // Left: SegmentedControl (All / Photos / Videos)
                     let seg_idx = match self.filter_kind {
@@ -1534,12 +1639,37 @@ impl RustyPhotosApp {
                         self.reload_from_db();
                     }
 
-                    // Compute exact space so toolbar controls never overlap at 100% or 150% scaling.
+                    let date_labels: [&str; 4] = [
+                        DatePreset::All.label(),
+                        DatePreset::Last7Days.label(),
+                        DatePreset::Last30Days.label(),
+                        DatePreset::LastYear.label(),
+                    ];
+                    let date_idx = DatePreset::ALL
+                        .iter()
+                        .position(|p| *p == self.date_preset)
+                        .unwrap_or(0);
+                    let sort_idx = match self.settings.sort_order {
+                        SortOrder::NewestFirst => 0,
+                        SortOrder::OldestFirst => 1,
+                    };
+                    let sort_labels = [EN.label_newest, EN.label_oldest];
+
+                    // Compute exact right-cluster width from measured widget sizes so SearchBox
+                    // never overlaps dropdowns at 100% or 150% scaling.
                     let avail = ui.available_width();
-                    let show_slider = avail >= 560.0;
-                    let right_controls_w = if show_slider { 440.0 } else { 300.0 };
-                    let search_w = (avail - right_controls_w - SPACE_2 * 2.0).clamp(96.0, 260.0);
-                    if avail >= 390.0
+                    let date_w = dropdown_width(ui, date_labels[date_idx], true);
+                    let sort_w = dropdown_width(ui, sort_labels[sort_idx], true);
+                    let slider_w = 132.0;
+                    let right_base = date_w + SPACE_2 + sort_w + SPACE_2 + CONTROL_H;
+                    let show_slider = avail >= right_base + slider_w + SPACE_2 + 128.0;
+                    let right_w = if show_slider {
+                        right_base + slider_w + SPACE_2
+                    } else {
+                        right_base
+                    };
+                    let search_w = (avail - right_w - SPACE_2 * 2.0).min(260.0);
+                    if search_w >= 112.0
                         && search_box(ui, pal, &mut self.search_text, EN.label_search, search_w)
                     {
                         self.reload_from_db();
@@ -1574,17 +1704,14 @@ impl RustyPhotosApp {
                             self.layout_dirty = true;
                         }
 
-                        let sort_idx = match self.settings.sort_order {
-                            SortOrder::NewestFirst => 0,
-                            SortOrder::OldestFirst => 1,
-                        };
                         if let Some(next_sort) = dropdown_button(
                             ui,
                             pal,
                             "sort_order",
                             Some(Icon::ArrowUpDown),
-                            &[EN.label_newest, EN.label_oldest],
+                            &sort_labels,
                             sort_idx,
+                            false,
                         ) {
                             self.settings.sort_order = if next_sort == 0 {
                                 SortOrder::NewestFirst
@@ -1595,16 +1722,6 @@ impl RustyPhotosApp {
                             self.reload_from_db();
                         }
 
-                        let date_labels: [&str; 4] = [
-                            DatePreset::All.label(),
-                            DatePreset::Last7Days.label(),
-                            DatePreset::Last30Days.label(),
-                            DatePreset::LastYear.label(),
-                        ];
-                        let date_idx = DatePreset::ALL
-                            .iter()
-                            .position(|p| *p == self.date_preset)
-                            .unwrap_or(0);
                         if let Some(next_date) = dropdown_button(
                             ui,
                             pal,
@@ -1612,6 +1729,7 @@ impl RustyPhotosApp {
                             Some(Icon::Calendar),
                             &date_labels,
                             date_idx,
+                            force_dates,
                         ) {
                             self.date_preset = DatePreset::ALL[next_date];
                             self.reload_from_db();
@@ -1623,6 +1741,7 @@ impl RustyPhotosApp {
 
     fn render_context_bars(&mut self, ui: &mut Ui) {
         let pal = self.palette;
+        let card_pal = pal.on_card();
 
         // Selection / Recycle Bin / Export contextual action bar
         let is_bin = matches!(self.view, GalleryView::RecycleBin);
@@ -1635,9 +1754,10 @@ impl RustyPhotosApp {
         if show_export {
             if let Some(prog) = self.export_progress.clone() {
                 egui::Frame::NONE
-                    .fill(pal.surface)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .fill(pal.card)
+                    .shadow(pal.card_elevation())
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
                     .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1659,7 +1779,7 @@ impl RustyPhotosApp {
                             );
                             if action_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 EN.action_cancel,
                                 None,
                                 ButtonVariant::Secondary,
@@ -1677,9 +1797,10 @@ impl RustyPhotosApp {
             }
         } else if show_selection {
             egui::Frame::NONE
-                .fill(pal.surface)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                .fill(pal.card)
+                .shadow(pal.card_elevation())
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
                 .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1693,7 +1814,7 @@ impl RustyPhotosApp {
                         if is_bin {
                             if action_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 EN.action_restore,
                                 Some(Icon::Undo),
                                 ButtonVariant::Primary,
@@ -1706,7 +1827,7 @@ impl RustyPhotosApp {
                             }
                             if action_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 EN.action_delete_forever,
                                 Some(Icon::Trash),
                                 ButtonVariant::Destructive,
@@ -1730,7 +1851,7 @@ impl RustyPhotosApp {
                             };
                             if let Some(next_c) = dropdown_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 "export_conflict",
                                 None,
                                 &[
@@ -1739,6 +1860,7 @@ impl RustyPhotosApp {
                                     "If exists: Overwrite",
                                 ],
                                 conflict_idx,
+                                false,
                             ) {
                                 self.export_conflict = match next_c {
                                     1 => ExportConflict::Skip,
@@ -1748,7 +1870,7 @@ impl RustyPhotosApp {
                             }
                             if action_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 EN.action_export,
                                 Some(Icon::Download),
                                 ButtonVariant::Primary,
@@ -1760,7 +1882,7 @@ impl RustyPhotosApp {
                             }
                             if action_button(
                                 ui,
-                                pal,
+                                card_pal,
                                 EN.action_delete,
                                 Some(Icon::Trash),
                                 ButtonVariant::Destructive,
@@ -1775,7 +1897,7 @@ impl RustyPhotosApp {
 
                         if action_button(
                             ui,
-                            pal,
+                            card_pal,
                             "Clear",
                             Some(Icon::Close),
                             ButtonVariant::Secondary,
@@ -1793,16 +1915,10 @@ impl RustyPhotosApp {
         if show_toast {
             if let Some(toast) = self.toast.clone() {
                 egui::Frame::NONE
-                    .fill(pal.surface)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if toast.is_error {
-                            pal.destructive
-                        } else {
-                            pal.border_strong
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .fill(pal.card)
+                    .shadow(pal.card_elevation())
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
                     .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1810,7 +1926,7 @@ impl RustyPhotosApp {
                                 RichText::new(&toast.message)
                                     .font(Palette::regular(FONT_BODY))
                                     .color(if toast.is_error {
-                                        pal.destructive
+                                        pal.destructive_text
                                     } else {
                                         pal.text_primary
                                     }),
@@ -1818,7 +1934,7 @@ impl RustyPhotosApp {
                             if toast.can_undo
                                 && action_button(
                                     ui,
-                                    pal,
+                                    card_pal,
                                     EN.action_undo,
                                     Some(Icon::Undo),
                                     ButtonVariant::Secondary,
@@ -1828,8 +1944,15 @@ impl RustyPhotosApp {
                             {
                                 self.undo_last_delete();
                             }
-                            if icon_button(ui, pal, "dismiss_toast", Icon::Close, "Dismiss", true)
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                card_pal,
+                                "dismiss_toast",
+                                Icon::Close,
+                                "Dismiss",
+                                true,
+                            )
+                            .clicked()
                             {
                                 self.toast = None;
                             }
@@ -1842,9 +1965,10 @@ impl RustyPhotosApp {
         if show_indexing {
             if let Some(p) = &self.last_progress {
                 egui::Frame::NONE
-                    .fill(pal.surface)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(RADIUS_CONTROL as u8))
+                    .fill(pal.card)
+                    .shadow(pal.card_elevation())
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
                     .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1890,32 +2014,38 @@ impl RustyPhotosApp {
                             vec2(ALBUM_CARD_W, ALBUM_CARD_W + 40.0),
                             Sense::click(),
                         );
-                        let bg = if resp.is_pointer_button_down_on() {
-                            pal.surface_active
-                        } else if resp.hovered() {
-                            pal.surface_hover
-                        } else {
-                            pal.surface
-                        };
+                        let ease = |raw: f32| 1.0 - (1.0 - raw).powi(3);
+                        let hov = ease(ui.ctx().animate_bool_with_time(
+                            resp.id.with("h"),
+                            resp.hovered(),
+                            TRANSITION_SECS,
+                        ));
+                        let prs = ease(ui.ctx().animate_bool_with_time(
+                            resp.id.with("p"),
+                            resp.is_pointer_button_down_on(),
+                            TRANSITION_SECS,
+                        ));
+                        let bg = Palette::lerp_color(
+                            Palette::lerp_color(pal.card, pal.hover, hov),
+                            pal.selected,
+                            prs,
+                        );
+                        ui.painter().add(
+                            pal.card_elevation()
+                                .as_shape(rect, CornerRadius::same(RADIUS_CARD as u8)),
+                        );
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(RADIUS_CARD as u8), bg);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(RADIUS_CARD as u8),
-                            Stroke::new(
-                                1.0_f32,
-                                if resp.hovered() {
-                                    pal.accent
-                                } else {
-                                    pal.border
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
                         if resp.has_focus() {
                             ui.painter().rect_stroke(
-                                rect.expand(1.0),
-                                CornerRadius::same((RADIUS_CARD + 1.0) as u8),
+                                rect,
+                                CornerRadius::same(RADIUS_CARD as u8),
+                                Stroke::new(1.0_f32, pal.focus_hairline),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().rect_stroke(
+                                rect.expand(1.5),
+                                CornerRadius::same((RADIUS_CARD + 1.5) as u8),
                                 Stroke::new(FOCUS_RING_W, pal.accent),
                                 egui::StrokeKind::Outside,
                             );
@@ -1935,19 +2065,14 @@ impl RustyPhotosApp {
                             if let Some((tex, tick)) = self.textures.get_mut(hash) {
                                 self.tex_clock = self.tex_clock.saturating_add(1);
                                 *tick = self.tex_clock;
-                                paint_image_cover(
-                                    ui.painter(),
-                                    img_rect,
-                                    tex.id(),
-                                    tex.size_vec2(),
-                                );
+                                paint_image_cover(ui, img_rect, tex.id(), tex.size_vec2());
                             } else if let Some(cover_id) = album.cover_media_id {
                                 if let Some(m) = self.items.iter().find(|x| x.id == cover_id) {
                                     self.request_thumbnail(m, ThumbPriority::Visible);
                                 }
                                 let icon_r =
                                     Rect::from_center_size(img_rect.center(), vec2(28.0, 28.0));
-                                icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text_muted);
+                                icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text_caption);
                             }
                         }
 
@@ -1992,84 +2117,57 @@ impl RustyPhotosApp {
         let pal = self.palette;
         let is_bin = matches!(self.view, GalleryView::RecycleBin);
 
-        // Header line (single clean row with heading + item count + optional Recycle Bin actions)
-        let title = match self.view {
-            GalleryView::AllPhotos => EN.nav_all_photos.to_string(),
-            GalleryView::AllVideos => EN.nav_all_videos.to_string(),
-            GalleryView::Favorites => EN.nav_favorites.to_string(),
-            GalleryView::RecycleBin => EN.nav_recycle_bin.to_string(),
-            GalleryView::Album(id) => self
-                .albums
-                .iter()
-                .find(|a| a.id == id)
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| "Album".to_string()),
-            _ => String::new(),
-        };
+        if is_bin {
+            if !self.items.is_empty() {
+                ui.label(
+                    RichText::new(EN.hint_recycle_bin_note)
+                        .font(Palette::regular(FONT_SECONDARY))
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(SPACE_2);
+            }
+        } else {
+            let title = match self.view {
+                GalleryView::AllPhotos => EN.nav_all_photos.to_string(),
+                GalleryView::AllVideos => EN.nav_all_videos.to_string(),
+                GalleryView::Favorites => EN.nav_favorites.to_string(),
+                GalleryView::Album(id) => self
+                    .albums
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "Album".to_string()),
+                _ => String::new(),
+            };
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(Palette::semibold(FONT_TITLE))
-                    .color(pal.text_primary),
-            );
-            ui.add_space(SPACE_2);
-            ui.label(
-                RichText::new(format!("{} items", self.items.len()))
-                    .font(Palette::regular(FONT_SECONDARY))
-                    .color(pal.text_muted),
-            );
-            if matches!(self.view, GalleryView::AllPhotos)
-                && !self.settings.excluded_all_photos_albums.is_empty()
-            {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(Palette::semibold(FONT_TITLE))
+                        .color(pal.text_primary),
+                );
                 ui.add_space(SPACE_2);
                 ui.label(
-                    RichText::new(format!(
-                        "{} folder(s) hidden",
-                        self.settings.excluded_all_photos_albums.len()
-                    ))
-                    .font(Palette::regular(FONT_CAPTION))
-                    .color(pal.accent),
+                    RichText::new(format!("{} items", self.items.len()))
+                        .font(Palette::regular(FONT_SECONDARY))
+                        .color(pal.text_caption),
                 );
-            }
-            if is_bin {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_button(
-                        ui,
-                        pal,
-                        EN.action_empty_bin,
-                        Some(Icon::Trash),
-                        ButtonVariant::Destructive,
-                        !self.items.is_empty() && !self.permanent_delete_busy,
-                    )
-                    .clicked()
-                    {
-                        self.confirm_permanent_delete = Some(self.items.clone());
-                    }
-                    if action_button(
-                        ui,
-                        pal,
-                        EN.action_undo,
-                        Some(Icon::Undo),
-                        ButtonVariant::Secondary,
-                        !self.undo_stack.is_empty() || !self.items.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.undo_last_delete();
-                    }
-                });
-            }
-        });
-
-        if is_bin {
-            ui.label(
-                RichText::new(EN.hint_recycle_bin_note)
-                    .font(Palette::regular(FONT_SECONDARY))
-                    .color(pal.text_secondary),
-            );
+                if matches!(self.view, GalleryView::AllPhotos)
+                    && !self.settings.excluded_all_photos_albums.is_empty()
+                {
+                    ui.add_space(SPACE_2);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} folder(s) hidden",
+                            self.settings.excluded_all_photos_albums.len()
+                        ))
+                        .font(Palette::regular(FONT_CAPTION))
+                        .color(pal.accent),
+                    );
+                }
+            });
+            ui.add_space(SPACE_2);
         }
-        ui.add_space(SPACE_2);
 
         if self.items.is_empty() {
             self.render_empty_state(ui);
@@ -2165,12 +2263,7 @@ impl RustyPhotosApp {
                                 {
                                     self.tex_clock = self.tex_clock.saturating_add(1);
                                     *tick = self.tex_clock;
-                                    paint_image_cover(
-                                        ui.painter(),
-                                        rect,
-                                        tex.id(),
-                                        tex.size_vec2(),
-                                    );
+                                    paint_image_cover(ui, rect, tex.id(), tex.size_vec2());
                                 } else {
                                     to_enqueue.push((item.clone(), prio));
                                     let icon = match item.kind {
@@ -2182,7 +2275,7 @@ impl RustyPhotosApp {
                                         rect.center(),
                                         vec2(icon_sz, icon_sz),
                                     );
-                                    icons::paint(ui.painter(), icon_r, icon, pal.text_muted);
+                                    icons::paint(ui.painter(), icon_r, icon, pal.text_caption);
                                 }
 
                                 if item.kind == MediaKind::Video {
@@ -2197,29 +2290,24 @@ impl RustyPhotosApp {
                                     );
                                     ui.painter().rect_filled(
                                         badge_rect,
-                                        CornerRadius::same(RADIUS_THUMB as u8),
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+                                        CornerRadius::same(RADIUS_PILL),
+                                        pal.badge_bg,
                                     );
                                     let play_r = Rect::from_center_size(
                                         pos2(badge_rect.left() + 9.0, badge_rect.center().y),
                                         vec2(10.0, 10.0),
                                     );
-                                    icons::paint(ui.painter(), play_r, Icon::Play, Color32::WHITE);
+                                    icons::paint(ui.painter(), play_r, Icon::Play, pal.badge_text);
                                     ui.painter().text(
-                                        pos2(badge_rect.right() - 5.0, badge_rect.center().y),
+                                        pos2(badge_rect.right() - 6.0, badge_rect.center().y),
                                         Align2::RIGHT_CENTER,
                                         badge_text,
                                         Palette::semibold(FONT_CAPTION),
-                                        Color32::WHITE,
+                                        pal.badge_text,
                                     );
                                 }
 
                                 if is_sel {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(RADIUS_THUMB as u8),
-                                        pal.accent_soft,
-                                    );
                                     ui.painter().rect_stroke(
                                         rect,
                                         CornerRadius::same(RADIUS_THUMB as u8),
@@ -2235,20 +2323,20 @@ impl RustyPhotosApp {
                                         ui.painter(),
                                         chk.shrink(3.5),
                                         Icon::Check,
-                                        pal.accent_text,
+                                        pal.accent_check,
                                     );
-                                } else if is_focus || resp.hovered() {
+                                } else if is_focus {
                                     ui.painter().rect_stroke(
                                         rect,
                                         CornerRadius::same(RADIUS_THUMB as u8),
-                                        Stroke::new(
-                                            if is_focus { FOCUS_RING_W } else { 1.0_f32 },
-                                            if is_focus {
-                                                pal.accent
-                                            } else {
-                                                pal.border_strong
-                                            },
-                                        ),
+                                        Stroke::new(FOCUS_RING_W, pal.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(RADIUS_THUMB as u8),
+                                        Stroke::new(1.0_f32, pal.focus_hairline),
                                         egui::StrokeKind::Inside,
                                     );
                                 }
@@ -2268,7 +2356,7 @@ impl RustyPhotosApp {
                     ui.painter().rect_filled(
                         marquee,
                         CornerRadius::same(RADIUS_THUMB as u8),
-                        pal.accent_soft,
+                        pal.focus_hairline,
                     );
                     ui.painter().rect_stroke(
                         marquee,
@@ -2354,7 +2442,7 @@ impl RustyPhotosApp {
                             _ => (Icon::Usb, EN.state_disconnected, EN.hint_android_usb, true),
                         }
                     };
-                icons::paint(ui.painter(), icon_rect, icon, pal.text_muted);
+                icons::paint(ui.painter(), icon_rect, icon, pal.text_caption);
                 ui.add_space(SPACE_3);
                 ui.label(
                     RichText::new(heading)
@@ -2399,7 +2487,7 @@ impl RustyPhotosApp {
                     ui.label(
                         RichText::new(EN.label_read_only)
                             .font(Palette::regular(FONT_CAPTION))
-                            .color(pal.text_muted),
+                            .color(pal.text_caption),
                     );
                 }
             });
@@ -2408,299 +2496,324 @@ impl RustyPhotosApp {
 
     fn render_settings_view(&mut self, ui: &mut Ui) {
         let pal = self.palette;
+        let card_pal = pal.on_card();
         let mut theme_changed = false;
         let mut sources_changed = false;
 
         ScrollArea::vertical().show(ui, |ui| {
-            ui.label(
-                RichText::new("Settings")
-                    .font(Palette::semibold(FONT_TITLE))
-                    .color(pal.text_primary),
-            );
-            ui.add_space(SPACE_4);
+            let col_w = ui.available_width().min(SETTINGS_MAX_W);
+            let pad_x = ((ui.available_width() - col_w) * 0.5).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad_x);
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.add_space(SPACE_2);
 
-            // Appearance card
-            settings_card(ui, pal, "Appearance", |ui| {
-                let idx = match self.settings.theme {
-                    ThemeMode::Dark => 0,
-                    ThemeMode::Light => 1,
-                    ThemeMode::System => 2,
-                };
-                if let Some(next) = segmented_control(
-                    ui,
-                    pal,
-                    "theme_mode",
-                    &["Dark", "Light", "System"],
-                    idx,
-                ) {
-                    self.settings.theme = match next {
-                        1 => ThemeMode::Light,
-                        2 => ThemeMode::System,
-                        _ => ThemeMode::Dark,
-                    };
-                    theme_changed = true;
-                }
-                ui.add_space(SPACE_1);
-                ui.label(
-                    RichText::new("Dark uses pitch black surfaces. Light uses warm beige with forest green accents.")
-                        .font(Palette::regular(FONT_SECONDARY))
-                        .color(pal.text_muted),
-                );
-            });
-            ui.add_space(SPACE_3);
-
-            // All Photos source filter card
-            settings_card(ui, pal, "All Photos folders", |ui| {
-                ui.label(
-                    RichText::new(
-                        "Choose which phone folders appear in All Photos. Unchecked folders (for example Telegram Images) stay accessible under Albums.",
-                    )
-                    .font(Palette::regular(FONT_SECONDARY))
-                    .color(pal.text_secondary),
-                );
-                ui.add_space(SPACE_2);
-                ui.horizontal(|ui| {
-                    if action_button(
-                        ui,
-                        pal,
-                        "Hide messaging apps",
-                        Some(Icon::Folder),
-                        ButtonVariant::Secondary,
-                        !self.albums.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        for album in &self.albums {
-                            let lower = format!("{} {}", album.name, album.path).to_ascii_lowercase();
-                            let is_messaging = lower.contains("telegram")
-                                || lower.contains("whatsapp")
-                                || lower.contains("snapchat")
-                                || lower.contains("signal");
-                            if is_messaging
-                                && !self.settings.excluded_all_photos_albums.contains(&album.path)
-                            {
-                                self.settings
-                                    .excluded_all_photos_albums
-                                    .push(album.path.clone());
-                            }
+                    // Appearance card
+                    settings_card(ui, pal, "Appearance", |ui| {
+                        let idx = match self.settings.theme {
+                            ThemeMode::Dark => 0,
+                            ThemeMode::Light => 1,
+                            ThemeMode::System => 2,
+                        };
+                        if let Some(next) = segmented_control(
+                            ui,
+                            card_pal,
+                            "theme_mode",
+                            &["Dark", "Light", "System"],
+                            idx,
+                        ) {
+                            self.settings.theme = match next {
+                                1 => ThemeMode::Light,
+                                2 => ThemeMode::System,
+                                _ => ThemeMode::Dark,
+                            };
+                            theme_changed = true;
                         }
-                        sources_changed = true;
-                    }
-                    if action_button(
-                        ui,
-                        pal,
-                        "Include all",
-                        Some(Icon::Check),
-                        ButtonVariant::Secondary,
-                        !self.settings.excluded_all_photos_albums.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.settings.excluded_all_photos_albums.clear();
-                        sources_changed = true;
-                    }
-                });
-                ui.add_space(SPACE_2);
-
-                if self.albums.is_empty() {
-                    ui.label(
-                        RichText::new("Connect a phone or load the demo library to tune folder visibility.")
-                            .font(Palette::regular(FONT_SECONDARY))
-                            .color(pal.text_muted),
-                    );
-                } else {
-                    for album in &self.albums {
-                        let mut included = !self
-                            .settings
-                            .excluded_all_photos_albums
-                            .contains(&album.path);
-                        let label = format!("{}  ({})", album.name, album.item_count);
-                        if fluent_checkbox(ui, pal, &mut included, &label) {
-                            if included {
-                                self.settings
-                                    .excluded_all_photos_albums
-                                    .retain(|p| p != &album.path);
-                            } else if !self
-                                .settings
-                                .excluded_all_photos_albums
-                                .contains(&album.path)
-                            {
-                                self.settings
-                                    .excluded_all_photos_albums
-                                    .push(album.path.clone());
-                            }
-                            sources_changed = true;
-                        }
-                    }
-                }
-            });
-            ui.add_space(SPACE_3);
-
-            // Backup whole gallery to PC (organized by folder/app name, never duplicating All Photos/Videos)
-            settings_card(ui, pal, "Backup gallery to PC", |ui| {
-                ui.label(
-                    RichText::new(
-                        "Pick a destination folder to copy every photo and video organized into per-app folders (Camera, WhatsApp Images, Telegram Images, and so on). Duplicate All Photos and All Videos folders are not created.",
-                    )
-                    .font(Palette::regular(FONT_SECONDARY))
-                    .color(pal.text_secondary),
-                );
-                ui.add_space(SPACE_2);
-                let can_backup = self.active_transport.is_some() && self.export_progress.is_none();
-                if action_button(
-                    ui,
-                    pal,
-                    "Backup folders to PC",
-                    Some(Icon::Download),
-                    ButtonVariant::Primary,
-                    can_backup,
-                )
-                .clicked()
-                {
-                    self.spawn_folder_picker(FolderPickPurpose::BackupGallery);
-                }
-                if self.active_transport.is_none() {
-                    ui.add_space(SPACE_1);
-                    ui.label(
-                        RichText::new("Connect your phone over USB to back up originals.")
-                            .font(Palette::regular(FONT_CAPTION))
-                            .color(pal.text_muted),
-                    );
-                }
-            });
-            ui.add_space(SPACE_3);
-
-            // Cache & connection card
-            settings_card(ui, pal, "Library & Cache", |ui| {
-                ui.label(
-                    RichText::new(format!("Location: {}", self.settings.cache_dir.display()))
-                        .font(Palette::regular(FONT_SECONDARY))
-                        .color(pal.text_secondary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Used: {} across {} thumbnail files (cap: {} MB)",
-                        format_bytes(self.cache_stats.total_bytes),
-                        self.cache_stats.files,
-                        self.settings.max_cache_mb
-                    ))
-                    .font(Palette::regular(FONT_CAPTION))
-                    .color(pal.text_muted),
-                );
-                ui.add_space(SPACE_2);
-                ui.horizontal(|ui| {
-                    if action_button(
-                        ui,
-                        pal,
-                        "Change folder",
-                        Some(Icon::Folder),
-                        ButtonVariant::Secondary,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.spawn_folder_picker(FolderPickPurpose::CacheDir);
-                    }
-                    if action_button(
-                        ui,
-                        pal,
-                        EN.action_clear_cache,
-                        Some(Icon::Trash),
-                        ButtonVariant::Destructive,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.confirm_clear_cache = true;
-                    }
-                });
-
-                ui.add_space(SPACE_2);
-                let mut cap = self.settings.max_cache_mb;
-                if ui
-                    .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
-                    .changed()
-                {
-                    self.settings.max_cache_mb = cap;
-                    let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
-                    self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
-                    self.persist_settings();
-                }
-
-                let mut probe = self.settings.max_video_probe_mb;
-                if ui
-                    .add(egui::Slider::new(&mut probe, 20..=500).text("Max video probe (MB)"))
-                    .changed()
-                {
-                    self.settings.max_video_probe_mb = probe;
-                    self.persist_settings();
-                }
-
-                ui.add_space(SPACE_2);
-                let mut prefer_adb = self.settings.prefer_adb;
-                let adb_note = if adb_available() {
-                    "Prefer ADB over WPD when USB debugging is authorized (adb found)"
-                } else {
-                    "Prefer ADB over WPD when available (adb not found on PATH)"
-                };
-                if fluent_checkbox(ui, pal, &mut prefer_adb, adb_note) {
-                    self.settings.prefer_adb = prefer_adb;
-                    self.persist_settings();
-                }
-            });
-
-            if self.confirm_clear_cache {
-                ui.add_space(SPACE_3);
-                egui::Frame::NONE
-                    .fill(pal.surface)
-                    .stroke(Stroke::new(1.0_f32, pal.destructive))
-                    .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
-                    .inner_margin(egui::Margin::same(SPACE_4 as i8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Delete all cached thumbnails from disk? Your phone is never touched.")
-                                .font(Palette::regular(FONT_BODY))
-                                .color(pal.text_primary),
-                        );
                         ui.add_space(SPACE_2);
+                        ui.label(
+                            RichText::new(
+                                "Choose how RustyPhotos looks, or follow your Windows setting.",
+                            )
+                            .font(Palette::regular(FONT_SECONDARY))
+                            .color(pal.text_secondary),
+                        );
+                    });
+                    ui.add_space(SPACE_5);
+
+                    // All Photos source filter card
+                    settings_card(ui, pal, "All Photos folders", |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Choose which phone folders appear in All Photos. Unchecked folders stay accessible under Albums.",
+                            )
+                            .font(Palette::regular(FONT_SECONDARY))
+                            .color(pal.text_secondary),
+                        );
+                        ui.add_space(SPACE_3);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
                             if action_button(
                                 ui,
-                                pal,
-                                "Delete cached thumbnails",
+                                card_pal,
+                                "Hide messaging apps",
+                                Some(Icon::Folder),
+                                ButtonVariant::Secondary,
+                                !self.albums.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                for album in &self.albums {
+                                    let lower = format!("{} {}", album.name, album.path)
+                                        .to_ascii_lowercase();
+                                    let is_messaging = lower.contains("telegram")
+                                        || lower.contains("whatsapp")
+                                        || lower.contains("snapchat")
+                                        || lower.contains("signal");
+                                    if is_messaging
+                                        && !self
+                                            .settings
+                                            .excluded_all_photos_albums
+                                            .contains(&album.path)
+                                    {
+                                        self.settings
+                                            .excluded_all_photos_albums
+                                            .push(album.path.clone());
+                                    }
+                                }
+                                sources_changed = true;
+                            }
+                            if action_button(
+                                ui,
+                                card_pal,
+                                "Include all",
+                                Some(Icon::Check),
+                                ButtonVariant::Secondary,
+                                !self.settings.excluded_all_photos_albums.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                self.settings.excluded_all_photos_albums.clear();
+                                sources_changed = true;
+                            }
+                        });
+                        ui.add_space(SPACE_3);
+
+                        if self.albums.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Connect a phone or load the demo library to tune folder visibility.",
+                                )
+                                .font(Palette::regular(FONT_SECONDARY))
+                                .color(pal.text_caption),
+                            );
+                        } else {
+                            for album in &self.albums {
+                                let mut included = !self
+                                    .settings
+                                    .excluded_all_photos_albums
+                                    .contains(&album.path);
+                                let label = format!("{}  ({})", album.name, album.item_count);
+                                if fluent_checkbox(ui, card_pal, &mut included, &label) {
+                                    if included {
+                                        self.settings
+                                            .excluded_all_photos_albums
+                                            .retain(|p| p != &album.path);
+                                    } else if !self
+                                        .settings
+                                        .excluded_all_photos_albums
+                                        .contains(&album.path)
+                                    {
+                                        self.settings
+                                            .excluded_all_photos_albums
+                                            .push(album.path.clone());
+                                    }
+                                    sources_changed = true;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(SPACE_5);
+
+                    // Backup whole gallery to PC
+                    settings_card(ui, pal, "Backup gallery to PC", |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Pick a destination folder to copy every photo and video organized into per-app folders. Duplicate All Photos and All Videos folders are not created.",
+                            )
+                            .font(Palette::regular(FONT_SECONDARY))
+                            .color(pal.text_secondary),
+                        );
+                        ui.add_space(SPACE_3);
+                        let can_backup =
+                            self.active_transport.is_some() && self.export_progress.is_none();
+                        if action_button(
+                            ui,
+                            card_pal,
+                            "Backup folders to PC",
+                            Some(Icon::Download),
+                            ButtonVariant::Primary,
+                            can_backup,
+                        )
+                        .clicked()
+                        {
+                            self.spawn_folder_picker(FolderPickPurpose::BackupGallery);
+                        }
+                        if self.active_transport.is_none() {
+                            ui.add_space(SPACE_2);
+                            ui.label(
+                                RichText::new("Connect your phone over USB to back up originals.")
+                                    .font(Palette::regular(FONT_CAPTION))
+                                    .color(pal.text_caption),
+                            );
+                        }
+                    });
+                    ui.add_space(SPACE_5);
+
+                    // Cache & connection card
+                    settings_card(ui, pal, "Library & Cache", |ui| {
+                        ui.label(
+                            RichText::new(format!("Location: {}", self.settings.cache_dir.display()))
+                                .font(Palette::regular(FONT_SECONDARY))
+                                .color(pal.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Used: {} across {} thumbnail files (cap: {} MB)",
+                                format_bytes(self.cache_stats.total_bytes),
+                                self.cache_stats.files,
+                                self.settings.max_cache_mb
+                            ))
+                            .font(Palette::regular(FONT_CAPTION))
+                            .color(pal.text_caption),
+                        );
+                        ui.add_space(SPACE_3);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                            if action_button(
+                                ui,
+                                card_pal,
+                                "Change folder",
+                                Some(Icon::Folder),
+                                ButtonVariant::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.spawn_folder_picker(FolderPickPurpose::CacheDir);
+                            }
+                            if action_button(
+                                ui,
+                                card_pal,
+                                EN.action_clear_cache,
                                 Some(Icon::Trash),
                                 ButtonVariant::Destructive,
                                 true,
                             )
                             .clicked()
                             {
-                                let _ = self.cache.clear();
-                                let _ = self.db.reset_all_thumb_states();
-                                self.textures.clear();
-                                self.cache_stats = self.cache.stats().unwrap_or_default();
-                                self.confirm_clear_cache = false;
-                                self.reload_from_db();
-                            }
-                            if action_button(
-                                ui,
-                                pal,
-                                EN.action_cancel,
-                                None,
-                                ButtonVariant::Secondary,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.confirm_clear_cache = false;
+                                self.confirm_clear_cache = true;
                             }
                         });
+
+                        ui.add_space(SPACE_3);
+                        let mut cap = self.settings.max_cache_mb;
+                        if ui
+                            .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
+                            .changed()
+                        {
+                            self.settings.max_cache_mb = cap;
+                            let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
+                            self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
+                            self.persist_settings();
+                        }
+
+                        let mut probe = self.settings.max_video_probe_mb;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut probe, 20..=500)
+                                    .text("Max video probe (MB)"),
+                            )
+                            .changed()
+                        {
+                            self.settings.max_video_probe_mb = probe;
+                            self.persist_settings();
+                        }
+
+                        ui.add_space(SPACE_2);
+                        let mut prefer_adb = self.settings.prefer_adb;
+                        let adb_note = if adb_available() {
+                            "Prefer ADB over WPD when USB debugging is authorized (adb found)"
+                        } else {
+                            "Prefer ADB over WPD when available (adb not found on PATH)"
+                        };
+                        if fluent_checkbox(ui, card_pal, &mut prefer_adb, adb_note) {
+                            self.settings.prefer_adb = prefer_adb;
+                            self.persist_settings();
+                        }
                     });
-            }
+
+                    if self.confirm_clear_cache {
+                        ui.add_space(SPACE_5);
+                        egui::Frame::NONE
+                            .fill(pal.card)
+                            .shadow(pal.card_elevation())
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
+                            .inner_margin(egui::Margin::same(SPACE_5 as i8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(
+                                        "Delete all cached thumbnails from disk? Your phone is never touched.",
+                                    )
+                                    .font(Palette::regular(FONT_BODY))
+                                    .color(pal.text_primary),
+                                );
+                                ui.add_space(SPACE_3);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                                    if action_button(
+                                        ui,
+                                        card_pal,
+                                        "Delete cached thumbnails",
+                                        Some(Icon::Trash),
+                                        ButtonVariant::Destructive,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = self.cache.clear();
+                                        let _ = self.db.reset_all_thumb_states();
+                                        self.textures.clear();
+                                        self.cache_stats = self.cache.stats().unwrap_or_default();
+                                        self.confirm_clear_cache = false;
+                                        self.reload_from_db();
+                                    }
+                                    if action_button(
+                                        ui,
+                                        card_pal,
+                                        EN.action_cancel,
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.confirm_clear_cache = false;
+                                    }
+                                });
+                            });
+                    }
+                    ui.add_space(SPACE_6);
+                });
+            });
         });
 
         if theme_changed {
             self.palette = Palette::resolve(self.settings.theme);
             self.palette.apply(ui.ctx());
+            self.chrome_dark_applied = None;
             self.persist_settings();
         }
         if sources_changed {
@@ -2714,6 +2827,7 @@ impl RustyPhotosApp {
             return;
         };
         let pal = self.palette;
+        let card_pal = pal.on_card();
         egui::Window::new("Delete permanently from phone?")
             .collapsible(false)
             .resizable(false)
@@ -2730,9 +2844,10 @@ impl RustyPhotosApp {
                 );
                 ui.add_space(SPACE_3);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
                     if action_button(
                         ui,
-                        pal,
+                        card_pal,
                         EN.action_delete_forever,
                         Some(Icon::Trash),
                         ButtonVariant::Destructive,
@@ -2744,7 +2859,7 @@ impl RustyPhotosApp {
                     }
                     if action_button(
                         ui,
-                        pal,
+                        card_pal,
                         EN.action_cancel,
                         None,
                         ButtonVariant::Secondary,
@@ -2803,12 +2918,6 @@ impl RustyPhotosApp {
 
                 let top_rect = Rect::from_min_size(screen.min, vec2(screen.width(), TOOLBAR_H));
                 ui.painter().rect_filled(top_rect, 0.0, pal.bg_sidebar);
-                ui.painter().rect_stroke(
-                    top_rect,
-                    0.0,
-                    Stroke::new(1.0_f32, pal.border),
-                    egui::StrokeKind::Inside,
-                );
                 ui.allocate_new_ui(
                     egui::UiBuilder::new().max_rect(top_rect.shrink2(vec2(SPACE_4, SPACE_2))),
                     |ui| {
@@ -2838,7 +2947,7 @@ impl RustyPhotosApp {
                                     self.items.len()
                                 ))
                                 .font(Palette::regular(FONT_SECONDARY))
-                                .color(pal.text_muted),
+                                .color(pal.text_caption),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
@@ -3041,7 +3150,7 @@ impl RustyPhotosApp {
                     ui.painter().rect_filled(
                         prev_r,
                         CornerRadius::same(RADIUS_CONTROL as u8),
-                        pal.surface,
+                        pal.card,
                     );
                     icons::paint(
                         ui.painter(),
@@ -3062,7 +3171,7 @@ impl RustyPhotosApp {
                     ui.painter().rect_filled(
                         next_r,
                         CornerRadius::same(RADIUS_CONTROL as u8),
-                        pal.surface,
+                        pal.card,
                     );
                     icons::paint(
                         ui.painter(),
@@ -3080,13 +3189,7 @@ impl RustyPhotosApp {
                         pos2(screen.right() - meta_w, screen.top() + TOOLBAR_H),
                         screen.max,
                     );
-                    ui.painter().rect_filled(meta_rect, 0.0, pal.surface);
-                    ui.painter().rect_stroke(
-                        meta_rect,
-                        0.0,
-                        Stroke::new(1.0_f32, pal.border),
-                        egui::StrokeKind::Inside,
-                    );
+                    ui.painter().rect_filled(meta_rect, 0.0, pal.bg_sidebar);
                     ui.allocate_new_ui(
                         egui::UiBuilder::new().max_rect(meta_rect.shrink(SPACE_4)),
                         |ui| {
@@ -3175,6 +3278,7 @@ impl RustyPhotosApp {
             return;
         }
         let pal = self.palette;
+        let card_pal = pal.on_card();
         egui::Window::new("Welcome to RustyPhotos")
             .collapsible(false)
             .resizable(false)
@@ -3204,7 +3308,7 @@ impl RustyPhotosApp {
                 ui.add_space(SPACE_3);
                 if action_button(
                     ui,
-                    pal,
+                    card_pal,
                     "Continue",
                     None,
                     ButtonVariant::Primary,
@@ -3220,12 +3324,16 @@ impl RustyPhotosApp {
 }
 
 impl eframe::App for RustyPhotosApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !self.applied_scale {
             if let Some(scale) = self.scale_override {
                 ctx.set_pixels_per_point(scale);
             }
             self.applied_scale = true;
+        }
+        if self.chrome_dark_applied != Some(self.palette.is_dark) {
+            self.palette.apply_window_chrome(frame);
+            self.chrome_dark_applied = Some(self.palette.is_dark);
         }
 
         self.drain_events(ctx);
@@ -3235,10 +3343,16 @@ impl eframe::App for RustyPhotosApp {
         self.render_toolbar(ctx);
 
         let pal = self.palette;
+        let content_bg = if pal.is_dark {
+            pal.content_surface
+        } else {
+            pal.bg
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(pal.bg)
+                    .fill(content_bg)
+                    .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8)),
             )
             .show(ctx, |ui| {
@@ -3274,13 +3388,13 @@ impl eframe::App for RustyPhotosApp {
 
 fn settings_card(ui: &mut Ui, pal: Palette, heading: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(pal.surface)
-        .stroke(Stroke::new(1.0_f32, pal.border))
+        .fill(pal.card)
+        .shadow(pal.card_elevation())
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
-        .inner_margin(egui::Margin::same(SPACE_4 as i8))
+        .inner_margin(egui::Margin::same(SPACE_5 as i8))
         .show(ui, |ui| {
-            let card_w = ui.available_width().min(680.0);
-            ui.set_width(card_w);
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(heading)
                     .font(Palette::semibold(FONT_SECTION))
@@ -3494,12 +3608,7 @@ fn open_with_system_player(path: &Path) {
     }
 }
 
-fn paint_image_cover(
-    painter: &egui::Painter,
-    rect: Rect,
-    tex_id: egui::TextureId,
-    img_size: egui::Vec2,
-) {
+fn paint_image_cover(ui: &Ui, rect: Rect, tex_id: egui::TextureId, img_size: egui::Vec2) {
     if img_size.x <= 0.0 || img_size.y <= 0.0 {
         return;
     }
@@ -3514,14 +3623,17 @@ fn paint_image_cover(
         let pad = (1.0 - keep) * 0.5;
         Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
     };
-    painter.image(tex_id, rect, uv, Color32::WHITE);
+    egui::Image::new((tex_id, img_size))
+        .uv(uv)
+        .corner_radius(CornerRadius::same(RADIUS_THUMB as u8))
+        .paint_at(ui, rect);
 }
 
 fn meta_row(ui: &mut Ui, pal: Palette, label: &str, value: &str) {
     ui.label(
         RichText::new(label)
             .font(Palette::regular(FONT_CAPTION))
-            .color(pal.text_muted),
+            .color(pal.text_caption),
     );
     ui.label(
         RichText::new(value)

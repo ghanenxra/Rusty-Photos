@@ -53,8 +53,13 @@ fn main() -> Result<()> {
         _ => None,
     });
     let skip_first_run = args.iter().any(|a| a == "--skip-first-run");
+    let select_first = args.iter().any(|a| a == "--select-first");
+    let open_dropdown_dates =
+        parse_str_flag(&args, "--open-dropdown").is_some_and(|s| s == "dates");
+    let seed_bin = parse_usize_flag(&args, "--seed-bin").unwrap_or(0);
+    let data_dir_override = parse_str_flag(&args, "--data-dir").map(std::path::PathBuf::from);
 
-    let base_dir = app_data_dir();
+    let base_dir = data_dir_override.unwrap_or_else(app_data_dir);
     let log_dir = base_dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
     let file_appender = tracing_appender::rolling::daily(&log_dir, "rustyphotos.log");
@@ -100,6 +105,9 @@ fn main() -> Result<()> {
         scale_override,
         initial_view,
         skip_first_run,
+        select_first,
+        open_dropdown_dates,
+        seed_bin,
     };
 
     eframe::run_native(

@@ -71,10 +71,10 @@ pub const EN: UiStrings = UiStrings {
     action_delete_forever: "Delete permanently",
     action_empty_bin: "Empty bin",
     action_undo: "Undo (Ctrl+Z)",
-    label_search: "Search filename or album",
+    label_search: "Search photos",
     label_newest: "Newest first",
     label_oldest: "Oldest first",
     label_read_only: "Browsing is read-only. Files on your phone are only deleted when confirmed inside Recycle Bin.",
-    hint_recycle_bin_empty: "Recycle Bin is empty. Select items and press Del to move them here.",
-    hint_recycle_bin_note: "Items here stay safe on your phone until you confirm Delete permanently. Press Ctrl+Z to undo.",
+    hint_recycle_bin_empty: "Deleted items appear here until you remove them permanently.",
+    hint_recycle_bin_note: "Items stay safe on your phone until you confirm Delete permanently.",
 };
