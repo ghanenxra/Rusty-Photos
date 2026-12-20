@@ -198,7 +198,7 @@ mod windows_wpd {
         WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
         WPD_RESOURCE_THUMBNAIL,
     };
-    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Foundation::{GENERIC_READ, PROPERTYKEY};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_SET,
@@ -207,7 +207,14 @@ mod windows_wpd {
     use super::DiscoveredDevice;
 
     const WPD_DEVICE_OBJECT_ID: &str = "DEVICE";
-    const SKIP_DIRS: &[&str] = &[".thumbnails", "data", "obb", ".trash", ".trashed"];
+    const SKIP_DIRS: &[&str] = &[
+        ".thumbnails",
+        ".statuses",
+        ".trash",
+        ".trashed",
+        "whatsapp stickers",
+        "whatsapp backup excluded stickers",
+    ];
 
     #[derive(Debug)]
     pub struct WpdWorker {
@@ -522,7 +529,8 @@ mod windows_wpd {
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
             // Enforce read-only access at the Windows Portable Devices boundary.
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, STGM_READ.0);
+            // Note: WPD_CLIENT_DESIRED_ACCESS takes Win32 GENERIC_* flags (not STGM_READ = 0).
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0);
 
             let device: IPortableDevice =
                 CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)
@@ -685,7 +693,10 @@ mod windows_wpd {
             let parent_lower = parent_path.to_ascii_lowercase();
             let skip_private_android =
                 parent_lower.ends_with("/android") && (lower == "data" || lower == "obb");
-            if !skip_private_android && !SKIP_DIRS.contains(&lower.as_str()) {
+            if !skip_private_android
+                && !lower.starts_with('.')
+                && !SKIP_DIRS.contains(&lower.as_str())
+            {
                 queue.push_back((obj_id.to_string(), full_path));
             }
             return None;
@@ -901,7 +912,9 @@ mod windows_wpd {
     }
 
     fn parse_iso_or_windows_date(raw: &str) -> Option<i64> {
+        use chrono::{Local, TimeZone};
         // Minimal parser for common WPD formatted strings (`YYYY/MM/DD:HH:MM:SS.sss` or ISO).
+        // Windows WPD formats `VT_DATE` strings in local wall-clock time, so interpret via `Local`.
         let digits: String = raw
             .chars()
             .map(|c| if c.is_ascii_digit() { c } else { ' ' })
@@ -913,13 +926,24 @@ mod windows_wpd {
         if nums.len() < 3 || nums[0] < 1970 || nums[0] > 2100 {
             return None;
         }
-        let year = nums[0];
-        let month = nums[1].clamp(1, 12);
-        let day = nums[2].clamp(1, 31);
-        let hour = nums.get(3).copied().unwrap_or(0).clamp(0, 23);
-        let min = nums.get(4).copied().unwrap_or(0).clamp(0, 59);
-        let sec = nums.get(5).copied().unwrap_or(0).clamp(0, 59);
-        Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
+        let year = nums[0] as i32;
+        let month = nums[1].clamp(1, 12) as u32;
+        let day = nums[2].clamp(1, 31) as u32;
+        let hour = nums.get(3).copied().unwrap_or(0).clamp(0, 23) as u32;
+        let min = nums.get(4).copied().unwrap_or(0).clamp(0, 59) as u32;
+        let sec = nums.get(5).copied().unwrap_or(0).clamp(0, 59) as u32;
+        Local
+            .with_ymd_and_hms(year, month, day, hour, min, sec)
+            .earliest()
+            .map(|dt| dt.timestamp())
+            .or_else(|| {
+                Some(
+                    days_from_civil(i64::from(year), i64::from(month), i64::from(day)) * 86_400
+                        + i64::from(hour) * 3600
+                        + i64::from(min) * 60
+                        + i64::from(sec),
+                )
+            })
     }
 
     /// Howard Hinnant's civil-from-date conversion returning days since Unix epoch.

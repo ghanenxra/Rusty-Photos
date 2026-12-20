@@ -94,7 +94,7 @@ Target check:
 - `cargo fmt --all -- --check`: pass
 - `cargo clippy --workspace --all-targets -- -D warnings`: pass
 - `cargo test --workspace`: 17 passed, 0 failed (includes `read_only_guard`, incremental diff, abort safety, LRU eviction, EXIF orientation, export conflicts, and 100k grid layout).
-- Live hardware check: **not yet run on this machine** (no Android or iPhone USB device was attached during build). Run with a real phone in File transfer mode to verify vendor-specific WPD behavior.
+- Live hardware check (Xiaomi Redmi Y3 over WPD/MTP): **passed** (`6,619` items / `47` albums after dot-folder and WhatsApp sticker filtering, `11.2 s` incremental rescan with `0` changes, `3/3` Camera WPD+EXIF+IFD1+full JPEG decode, Media Foundation MP4 poster+duration, exact local wall-clock timestamps, and graceful WIC `0xC00D5212` message when HEVC Video Extensions are absent). See [docs/DEVICE_NOTES.md](docs/DEVICE_NOTES.md). Not yet tested on Samsung, OnePlus, ADB, or iPhone.
 
 ## License
 

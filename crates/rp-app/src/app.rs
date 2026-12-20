@@ -386,7 +386,7 @@ impl RustyPhotosApp {
         };
 
         if let Ok(albums) = self.db.list_albums(&device_id) {
-            self.albums = albums;
+            self.albums = disambiguate_album_names(albums);
         }
 
         let filter = MediaFilter {
@@ -2401,4 +2401,21 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
         s.push_str("...");
         s
     }
+}
+
+fn disambiguate_album_names(mut albums: Vec<Album>) -> Vec<Album> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for album in &albums {
+        *counts.entry(album.name.clone()).or_default() += 1;
+    }
+    for album in &mut albums {
+        if counts.get(&album.name).copied().unwrap_or(0) > 1 {
+            if let Some((parent, _)) = album.path.rsplit_once('/') {
+                if let Some(grand) = parent.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    album.name = format!("{grand} / {}", album.name);
+                }
+            }
+        }
+    }
+    albums
 }

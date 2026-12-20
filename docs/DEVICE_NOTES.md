@@ -38,6 +38,17 @@
 - **Poster frames & duration:** Extracted via **Windows Media Foundation (`IMFSourceReader`)** using OS codecs only (no bundled FFmpeg). MKV support depends on Windows Media Extensions / installed DirectShow/MF codecs; unsupported containers show a clean placeholder badge.
 - **Playback in v1:** Clicking Play in the viewer copies the selected video to a temporary file inside the local cache folder (cleaned on exit) and opens it with the user's default Windows media player. This keeps the release binary small (<15 MB, target <10 MB).
 
-## Verification Gap Note
+## Live Hardware Verification Log
 
-- As of initial scaffold creation, no physical Android or iPhone device is attached to this build machine (Windows PnP history shows previously paired `Redmi Y3`, `ashok's M31`, and `OnePlus Nord CE4 Lite 5G`). End-to-end validation in automated CI uses `MockTransport` (including a 100,000-item stress dataset); live hardware verification steps are documented so you can run them the moment a phone is plugged in.
+- **Xiaomi Redmi Y3 (`USB\VID_2717&PID_FF40\F625BE6`, Android MTP over WPD):**
+  - **Fix discovered (`WPD_CLIENT_DESIRED_ACCESS`):** Windows Portable Devices requires Win32 `GENERIC_READ` (`0x80000000`) when opening the device session (`IPortableDevice::Open`), **not** `STGM_READ` (`0`). Passing `STGM_READ` caused `EnumObjects` to fail with `0x80070005` (`E_ACCESSDENIED`). `GetStream` continues to use `STGM_READ`.
+  - **First scan (before sticker filter, cold MTP cache):** `7,631` media items across `52` albums (`6,851` photos, `780` videos; `JPG: 5768, WEBP: 979, MP4: 768, PNG: 67, HEIC: 37, MOV: 12`) in `208.2 s` (`36.7 items/s`), zero crashes, zero missing timestamps.
+  - **Re-scan (after dot-folder & sticker filter, warm MTP cache):** `6,619` media items across `47` albums (`5,845` photos, `774` videos; `JPG: 5731, MP4: 762, PNG: 59, HEIC: 37, WEBP: 18, MOV: 12`) in `13.1 s` (`504.6 items/s`).
+  - **Incremental reconnect rescan:** `6,619` items verified with `added=0, updated=0, removed=0` in `11.2 s`.
+  - **Camera EXIF & embedded thumbnails (`3/3` passed):** `wpd_thumb=ok` (`9,101` to `20,826` bytes), `ifd1_bytes` matched, `taken_at` and dimensions (`3264x2448`, `4000x3000`) extracted from 128 KB range reads (`0..131072`), and full JPEG decode/resize succeeded (`19,552` bytes thumb). Messaging-app re-encoded JPEGs cleanly had no WPD/EXIF thumbnails (expected).
+  - **WPD properties:** `WPD_MEDIA_WIDTH`, `WPD_MEDIA_HEIGHT`, and `WPD_MEDIA_DURATION` were omitted by the device during basic enumeration (`missing_dims=6619`, `videos_with_duration=0`); RustyPhotos backfills them lazily during thumbnail decode and Media Foundation video probing.
+  - **Timestamps:** WPD formats `VT_DATE` strings in local wall-clock time; `mtp_wpd.rs` parses them using `chrono::Local` (`local_time="2026-12-20 17:35:09 +0530"`, matching the phone clock instead of the previous `+05:30` UTC shift).
+  - **Noise folders:** Hidden dot-folders (e.g. `.Statuses`, `.thumbnails`) and WhatsApp sticker caches (`WhatsApp Stickers`, `WhatsApp Backup Excluded Stickers`) are skipped during WPD enumeration, dropping `1,012` sticker/hidden files (`WEBP` reduced from `979` to `18`).
+  - **WIC HEIC:** `CreateDecoderFromStream`, `GetFrame`, `GetSize`, and `Initialize` succeeded, while `CopyPixels` returned `0xC00D5212` (`MF_E_TOPO_CODEC_NOT_FOUND`), surfaced as a clear actionable error explaining **HEIF Image Extensions** and **HEVC Video Extensions** from the Microsoft Store.
+  - **Media Foundation video poster:** Succeeded on real MP4s (`720x1280` / `7,106 ms` and `480x848` / `21,734 ms`) with zero bundled FFmpeg.
+- **Not yet tested on live hardware:** Samsung (`ashok's M31`), OnePlus (`OnePlus Nord CE4 Lite 5G`), ADB transport (`adb` not installed on build host), and iPhone (`Apple Devices` / `DCIM`).

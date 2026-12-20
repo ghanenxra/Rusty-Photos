@@ -149,7 +149,15 @@ mod win {
             let mut rgba = vec![0u8; total];
             converter
                 .CopyPixels(std::ptr::null(), stride, &mut rgba)
-                .map_err(|e| ThumbError::Decode(format!("WIC CopyPixels: {e}")))?;
+                .map_err(|e| {
+                    if e.code().0 as u32 == 0xC00D_5212 {
+                        ThumbError::CodecUnavailable(
+                            "HEIC pixel decoder missing (0xC00D5212): install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store.".to_string(),
+                        )
+                    } else {
+                        ThumbError::Decode(format!("WIC CopyPixels: {e}"))
+                    }
+                })?;
 
             Ok(NativeFrame {
                 width,
