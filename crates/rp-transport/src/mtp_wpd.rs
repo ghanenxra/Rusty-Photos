@@ -525,8 +525,8 @@ mod windows_wpd {
                     .map_err(|e| TransportError::Backend(format!("client info: {e}")))?;
             let app_name = to_wide("RustyPhotos");
             let _ = client.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 0);
-            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
+            let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 0);
             let _ = client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
             // Enforce read-only access at the Windows Portable Devices boundary.
             // Note: WPD_CLIENT_DESIRED_ACCESS takes Win32 GENERIC_* flags (not STGM_READ = 0).

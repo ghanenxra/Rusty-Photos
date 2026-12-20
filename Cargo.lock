@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "rp-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "rp-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "rp-index"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "rp-thumbs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "rp-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",

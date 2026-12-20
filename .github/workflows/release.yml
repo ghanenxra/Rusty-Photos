@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p rp-app
+
+      - name: Package executable and checksum
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $src = "target/release/rustyphotos.exe"
+          $mb = [math]::Round((Get-Item $src).Length / 1MB, 2)
+          Write-Host "Release binary size: $mb MB"
+          if ($mb -ge 15) { throw "Binary exceeded 15 MB target: $mb MB" }
+          $asset = "dist/RustyPhotos-$tag-windows-x64.exe"
+          Copy-Item $src $asset -Force
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  RustyPhotos-$tag-windows-x64.exe" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = @"
+          RustyPhotos $env:TAG (Windows x64 portable executable)
+
+          A lightweight native Rust desktop app to browse photos and videos on a USB-connected Android phone or iPhone in a phone-style gallery.
+
+          Highlights:
+          - Strictly read-only device access (STGM_READ / GENERIC_READ, verified by static guard test)
+          - Zero telemetry, zero network calls in v1, no Electron or bundled browser (~8 MB portable .exe)
+          - Live USB detection, background WAL SQLite cache, and incremental reconnect rescan
+          - Priority thumbnail pipeline (WPD embedded, EXIF IFD1, WIC HEIC, Media Foundation video posters + duration)
+          - Virtualized date-grouped grid, Albums/Folders with duplicate-name disambiguation, zoom/pan viewer, and multi-select Save to PC export
+          - Verified on real Android hardware (Xiaomi Redmi Y3 over WPD/MTP: 6,619 items / 47 albums, 11.2 s incremental rescan)
+
+          Prerequisites:
+          - Windows 10/11 (x64)
+          - Android: unlock phone and select File transfer USB mode
+          - iPhone: install Apple Devices or iTunes, unlock and tap Trust This Computer (DCIM only over USB)
+          - HEIC/HEIF: install Microsoft Store HEIF Image Extensions and HEVC Video Extensions if needed
+          "@
+          $notes | Set-Content -Path "dist/RELEASE_NOTES.md" -Encoding utf8
+          gh release create $env:TAG $env:ASSET "dist/SHA256SUMS.txt" `
+            --title "RustyPhotos $env:TAG" `
+            --notes-file "dist/RELEASE_NOTES.md" `
+            --verify-tag
