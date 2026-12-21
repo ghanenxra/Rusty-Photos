@@ -151,6 +151,16 @@ Target check:
 - Current `v1.2.1` release binary: `8.21 MB` (`8,613,376` bytes, SHA-256 `09E520C52EC3D2F08D2A7E4F8D41166D91E192B68DB91CDA8897F4564E244102`). Benchmark table above reflects the earlier `v1.0` build host run.
 - Live hardware check (Xiaomi Redmi Y3 over WPD/MTP): **passed** (`6,619` items / `47` albums after dot-folder and WhatsApp sticker filtering, `11.2 s` incremental rescan with `0` changes, `3/3` Camera WPD+EXIF+IFD1+full JPEG decode, Media Foundation MP4 poster+duration, exact local wall-clock timestamps, and graceful WIC `0xC00D5212` message when HEVC Video Extensions are absent). See [docs/DEVICE_NOTES.md](docs/DEVICE_NOTES.md). Not yet tested on Samsung, OnePlus, ADB, or iPhone.
 
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (pending approval for upcoming releases). See [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) for signing roles and privacy disclosures.
+
+For current unsigned releases, Windows SmartScreen may display **Unknown publisher** on first launch. Verify the download against the release's `SHA256SUMS.txt` before running, then choose **More info -> Run anyway**:
+
+```powershell
+Get-FileHash .\RustyPhotos-v1.3.0-windows-x64.exe -Algorithm SHA256
+```
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
