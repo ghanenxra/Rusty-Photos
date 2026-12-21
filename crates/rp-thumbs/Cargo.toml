@@ -22,4 +22,8 @@ tracing.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
 rp-transport.workspace = true

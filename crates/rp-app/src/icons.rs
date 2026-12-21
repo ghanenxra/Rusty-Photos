@@ -29,6 +29,8 @@ pub enum Icon {
     Play,
     Refresh,
     Warning,
+    Phone,
+    ImageOff,
 }
 
 /// Embedded Lucide-derived SVG source (`viewBox="0 0 24 24"`, stroke-only monochrome).
@@ -93,6 +95,12 @@ pub fn svg_source(icon: Icon) -> &'static str {
         }
         Icon::Warning => {
             r#"<svg viewBox="0 0 24 24"><path d="M12 3 L22 20 H2 Z"/><path d="M12 9 V14"/><circle cx="12" cy="17.2" r="0.8" fill="1"/></svg>"#
+        }
+        Icon::Phone => {
+            r#"<svg viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2"/><path d="M10.5 18.5 H13.5"/></svg>"#
+        }
+        Icon::ImageOff => {
+            r#"<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 21 L21 3"/><path d="M21 15 L16 10 L12 14"/></svg>"#
         }
     }
 }

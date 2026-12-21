@@ -38,7 +38,7 @@
   </picture>
 </p>
 
-Browsing and scanning are **read-only** toward the phone; permanent device deletion is strictly gated behind explicit confirmation inside **Recycle Bin**. Zero telemetry, zero network calls, and no Electron or bundled browser.
+Browsing and scanning are **read-only** toward the phone; permanent device deletion is strictly gated behind explicit confirmation inside **Recycle Bin**. Zero telemetry, no network calls except the optional manual update check, and no Electron or bundled browser.
 
 ## Screenshots
 

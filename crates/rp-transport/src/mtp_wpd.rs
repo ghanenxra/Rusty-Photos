@@ -823,6 +823,9 @@ mod windows_wpd {
         queue_dirs.push_back((WPD_DEVICE_OBJECT_ID.to_string(), String::new()));
 
         let mut discovered = 0u64;
+        let mut skipped_hidden = 0u64;
+        let mut skipped_dirs = 0u64;
+        let mut skipped_unsupported = 0u64;
         while let Some((parent_id, parent_path)) = queue_dirs.pop_front() {
             if out.is_closed() || shutdown.load(Ordering::Relaxed) {
                 break;
@@ -871,8 +874,15 @@ mod windows_wpd {
                         CoTaskMemFree(Some(raw.0 as *const _));
                     }
 
-                    if let Some(item) = inspect_object(sess, &obj_id, &parent_path, &mut queue_dirs)
-                    {
+                    if let Some(item) = inspect_object(
+                        sess,
+                        &obj_id,
+                        &parent_path,
+                        &mut queue_dirs,
+                        &mut skipped_hidden,
+                        &mut skipped_dirs,
+                        &mut skipped_unsupported,
+                    ) {
                         discovered += 1;
                         if out.blocking_send(Ok(item)).is_err() {
                             return Ok(());
@@ -885,6 +895,10 @@ mod windows_wpd {
             }
         }
 
+        info!(
+            discovered,
+            skipped_hidden, skipped_dirs, skipped_unsupported, "WPD enumeration finished"
+        );
         if discovered == 0 {
             debug!(
                 "WPD scan completed with 0 media items (phone may be locked or in charging mode)"
@@ -898,6 +912,9 @@ mod windows_wpd {
         obj_id: &str,
         parent_path: &str,
         queue: &mut VecDeque<(String, String)>,
+        skipped_hidden: &mut u64,
+        skipped_dirs: &mut u64,
+        skipped_unsupported: &mut u64,
     ) -> Option<RemoteEntry> {
         let wide_id = to_wide(obj_id);
         let vals = unsafe {
@@ -910,6 +927,7 @@ mod windows_wpd {
             .map(|b| b.as_bool())
             .unwrap_or(false);
         if hidden {
+            *skipped_hidden += 1;
             return None;
         }
 
@@ -938,11 +956,16 @@ mod windows_wpd {
                 && !SKIP_DIRS.contains(&lower.as_str())
             {
                 queue.push_back((obj_id.to_string(), full_path));
+            } else {
+                *skipped_dirs += 1;
             }
             return None;
         }
 
-        let fmt = classify_media(&name, None)?;
+        let Some(fmt) = classify_media(&name, None) else {
+            *skipped_unsupported += 1;
+            return None;
+        };
         let size = unsafe {
             vals.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE)
                 .unwrap_or(0)

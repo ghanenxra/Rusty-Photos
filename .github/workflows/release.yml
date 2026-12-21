@@ -66,12 +66,15 @@ jobs:
           A lightweight native Rust desktop app to browse photos and videos on a USB-connected Android phone or iPhone in a phone-style gallery.
 
           Highlights:
-          - Viewer reliability fix: stable media_id tracking and generation cancellation prevent mismatched photos when navigating quickly
-          - Zoom/scroll isolation: Ctrl+scroll and viewer zoom consume wheel events so the background gallery never scrolls unexpectedly
-          - Save/export hang fix: WPD high-priority command preemption, shutdown/chunk cancellation, thumbnail pause during exports, async folder picker, and throttled repaints
-          - Settings -> Backup gallery to PC: copies all media organized by per-app folder (Camera, WhatsApp Images, Telegram Images, etc.) with no duplicate All Photos/All Videos folders
-          - Bespoke minimalist viewfinder app icon embedded in the window title bar, taskbar, and Windows executable
-          - Windows 11 Fluent UI polish with pitch-dark neutral theme, beige + forest-green light theme, embedded Lucide SVG icons, Recycle Bin with Del / Ctrl+Z undo, and All Photos folder filter
+          - Fresh-launch state: never displays stale cached galleries on startup or after unplug; shows clear connect, scanning, and empty states while keeping SQLite index on disk for fast incremental rescans
+          - Viewer delete keeps viewer open on neighbor (previous item first, else next, closing only when empty) with stable media_id tracking and Ctrl+Z undo safety
+          - Thumbnail reliability: distance-from-viewport priority queue, stale scrolled-away job cancellation, 3-attempt backoff retries with warn logging, distinct no-preview icon, and right-click Retry thumbnail
+          - Video poster fix: respects Media Foundation IMF2DBuffer::Lock2D pitch, MF_MT_DEFAULT_STRIDE (including bottom-up negative strides), and MF_MT_VIDEO_ROTATION; bumps thumbnail cache version to v2 to regenerate broken posters
+          - Per-folder scroll isolation: each view/folder maintains an independent ScrollArea offset
+          - Select all: Ctrl+A and Select all / Deselect all buttons in folder header and selection bar (selects all matching items including offscreen rows)
+          - Export progress fix and original-quality verification: eliminated race keeping progress bar stuck, added panic guard and Open folder toast button, and verifies written bytes against indexed remote size
+          - Local-only Clear thumbnail cache with pre-clear size display, confirmation, and freed-space summary
+          - Optional manual in-app updater under Settings -> About checking GitHub Releases with SHA-256 verification and Windows-safe self-replacement
 
           Prerequisites:
           - Windows 10/11 (x64)

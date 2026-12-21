@@ -45,10 +45,9 @@ use crate::theme::{
     RADIUS_PILL, RADIUS_THUMB, SECTION_HEADER_H, SETTINGS_MAX_W, SIDEBAR_W, SPACE_1, SPACE_2,
     SPACE_3, SPACE_4, SPACE_5, SPACE_6, TOOLBAR_H, TRANSITION_SECS,
 };
+use crate::updater::{self, ReleaseInfo};
 
 const MAX_GPU_TEXTURES: usize = 240;
-const OFFLINE_CACHE_GRACE_SECS: i64 = 15 * 60;
-const OFFLINE_CACHE_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// Startup overrides passed from CLI flags (used for testing / deterministic screenshots).
 #[derive(Debug, Clone, Default)]
@@ -61,6 +60,7 @@ pub struct LaunchOptions {
     pub select_first: bool,
     pub open_dropdown_dates: bool,
     pub seed_bin: usize,
+    pub mark_first_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +103,27 @@ enum BackendEvent {
         failed: usize,
         first_error: Option<String>,
     },
+    UpdateCheckFinished(Result<Option<ReleaseInfo>, String>),
+    UpdateDownloadProgress {
+        tag: String,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateDownloadFinished(Result<PathBuf, String>),
+}
+
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        tag: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Error(String),
 }
 
 struct ViewerState {
@@ -129,6 +150,7 @@ struct DragSelectState {
 struct Toast {
     message: String,
     can_undo: bool,
+    open_folder: Option<PathBuf>,
     is_error: bool,
     created_at: Instant,
 }
@@ -196,8 +218,8 @@ pub struct RustyPhotosApp {
     pending_select_first: bool,
     pending_open_dates_dropdown: bool,
     pending_seed_bin: usize,
-    offline_since: Option<Instant>,
-    offline_cleared: bool,
+    pending_mark_first_failed: bool,
+    update_state: UpdateState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +287,10 @@ impl RustyPhotosApp {
             &settings.cache_dir,
             settings.max_cache_mb.saturating_mul(1024 * 1024),
         )?;
+        if cache.was_upgraded() {
+            info!("Thumbnail cache version upgraded; resetting thumb_state rows to regenerate");
+            let _ = db.reset_all_thumb_states();
+        }
         let cache_stats = cache.stats().unwrap_or_default();
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -362,38 +388,15 @@ impl RustyPhotosApp {
             pending_select_first: launch.select_first,
             pending_open_dates_dropdown: launch.open_dropdown_dates,
             pending_seed_bin: launch.seed_bin,
-            offline_since: None,
-            offline_cleared: false,
+            pending_mark_first_failed: launch.mark_first_failed,
+            update_state: UpdateState::Idle,
         };
 
         if let Some(count) = launch.mock_count {
             app.start_mock_device(count);
         } else {
-            if let Ok(devices) = app.db.list_devices() {
-                if let Some(recent) = devices.first() {
-                    let now_ts = unix_now();
-                    if is_cache_expired(recent.last_seen, now_ts) {
-                        app.offline_cleared = true;
-                        app.status_note = String::new();
-                    } else {
-                        let age_secs = now_ts.saturating_sub(recent.last_seen).max(0) as u64;
-                        app.offline_since = Instant::now()
-                            .checked_sub(Duration::from_secs(age_secs))
-                            .or_else(|| Some(Instant::now()));
-                        app.active_device = Some(DeviceInfo {
-                            id: rp_core::DeviceId(recent.id.clone()),
-                            name: recent.name.clone(),
-                            kind: recent.kind,
-                            transport_name: "cache".to_string(),
-                            supports_favorites: recent.kind == DeviceKind::Mock,
-                            read_only_note: EN.hint_offline_cache.to_string(),
-                        });
-                        app.supports_favorites = recent.kind == DeviceKind::Mock;
-                        app.status_note = EN.hint_offline_cache.to_string();
-                        app.reload_from_db();
-                    }
-                }
-            }
+            // Fresh-launch state: never display the previously cached gallery on startup.
+            // Keep SQLite index on disk for fast incremental rescans once a phone connects.
             app.trigger_device_discovery();
         }
 
@@ -404,6 +407,17 @@ impl RustyPhotosApp {
         self.toast = Some(Toast {
             message: message.into(),
             can_undo,
+            open_folder: None,
+            is_error,
+            created_at: Instant::now(),
+        });
+    }
+
+    fn show_export_toast(&mut self, message: impl Into<String>, folder: PathBuf, is_error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            can_undo: false,
+            open_folder: Some(folder),
             is_error,
             created_at: Instant::now(),
         });
@@ -540,7 +554,7 @@ impl RustyPhotosApp {
         }
     }
 
-    fn clear_displayed_cache(&mut self) {
+    fn clear_displayed_library(&mut self) {
         self.active_device = None;
         self.supports_favorites = false;
         self.status_note.clear();
@@ -556,13 +570,33 @@ impl RustyPhotosApp {
         self.confirm_permanent_delete = None;
         self.textures.clear();
         self.layout_dirty = true;
-        self.offline_cleared = true;
+    }
+
+    fn toggle_select_all(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let all_selected = self.items.iter().all(|m| self.selected_ids.contains(&m.id));
+        if all_selected {
+            self.selected_ids.clear();
+        } else {
+            self.selected_ids = self.items.iter().map(|m| m.id).collect();
+        }
     }
 
     fn move_items_to_recycle_bin(&mut self, ids: Vec<i64>) {
         if ids.is_empty() {
             return;
         }
+        // Resolve viewer neighbor from the item list BEFORE soft-deleting and refreshing.
+        let viewer_neighbor = self.viewer.as_ref().and_then(|v| {
+            if ids.contains(&v.media_id) {
+                Some(neighbor_after_removing(&self.items, v.media_id))
+            } else {
+                None
+            }
+        });
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -574,8 +608,13 @@ impl RustyPhotosApp {
                 }
                 self.undo_stack.push(ids.clone());
                 self.selected_ids.clear();
-                self.viewer = None;
                 self.reload_from_db();
+                if let Some(next_id_opt) = viewer_neighbor {
+                    match next_id_opt.and_then(|nid| self.items.iter().position(|m| m.id == nid)) {
+                        Some(idx) => self.open_viewer_at(idx),
+                        None => self.viewer = None,
+                    }
+                }
                 self.show_toast(
                     format!("Moved {changed} item(s) to Recycle Bin."),
                     true,
@@ -683,14 +722,14 @@ impl RustyPhotosApp {
             need_repaint = true;
             match ev {
                 BackendEvent::Connected { info, transport } => {
-                    self.offline_since = None;
-                    self.offline_cleared = false;
                     self.supports_favorites = info.supports_favorites;
                     self.status_note = info.read_only_note.clone();
                     self.active_device = Some(info.clone());
                     self.active_transport = Some(Arc::clone(&transport));
                     self.thumb_pool.set_transport(Some(Arc::clone(&transport)));
-                    self.reload_from_db();
+                    self.items.clear();
+                    self.albums.clear();
+                    self.layout_dirty = true;
                     self.start_index_scan(info, transport);
                 }
                 BackendEvent::ConnectFailed { state, message } => {
@@ -701,15 +740,10 @@ impl RustyPhotosApp {
                     if let Some(cancel) = self.scan_cancel.take() {
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    if let Some(dev_id) = self.active_device_id().map(ToOwned::to_owned) {
-                        let _ = self.db.touch_device_last_seen(&dev_id, unix_now());
-                    }
                     self.active_transport = None;
                     self.thumb_pool.set_transport(None);
                     self.device_state = DeviceState::Disconnected;
-                    self.offline_since = Some(Instant::now());
-                    self.offline_cleared = false;
-                    self.status_note = EN.hint_offline_cache.to_string();
+                    self.clear_displayed_library();
                 }
                 BackendEvent::IndexUpdate(prog) => {
                     let done = prog.done;
@@ -740,6 +774,14 @@ impl RustyPhotosApp {
                             }
                         }
                         self.reload_from_db();
+                        if self.pending_mark_first_failed && self.items.len() >= 2 {
+                            self.pending_mark_first_failed = false;
+                            let fail_id = self.items[1].id;
+                            let fail_hash = self.items[1].hash.to_string();
+                            let _ = self.db.set_thumb_state(fail_id, ThumbState::Failed);
+                            self.textures.remove(&fail_hash);
+                            self.items[1].thumb_state = ThumbState::Failed;
+                        }
                         if self.pending_select_first && !self.items.is_empty() {
                             self.pending_select_first = false;
                             self.selected_ids.insert(self.items[0].id);
@@ -853,12 +895,15 @@ impl RustyPhotosApp {
                     }
                 }
                 BackendEvent::ExportUpdate(prog) => {
-                    self.export_progress = Some(prog);
+                    if self.export_cancel.is_some() {
+                        self.export_progress = Some(prog);
+                    }
                 }
                 BackendEvent::ExportFinished(res) => {
                     self.export_progress = None;
                     self.export_cancel = None;
                     self.thumb_pool.set_paused(false);
+                    let folder = res.destination.clone();
                     let summary = if res.cancelled {
                         format!(
                             "Export cancelled ({} saved, {} skipped).",
@@ -872,16 +917,60 @@ impl RustyPhotosApp {
                             res.failed,
                             res.first_error.unwrap_or_default()
                         )
-                    } else {
+                    } else if res.skipped > 0 {
                         format!(
-                            "Saved {} item(s) ({} skipped) to {}.",
+                            "Saved {} items ({} skipped) to {}",
                             res.exported,
                             res.skipped,
                             res.destination.display()
                         )
+                    } else {
+                        format!(
+                            "Saved {} items to {}",
+                            res.exported,
+                            res.destination.display()
+                        )
                     };
-                    self.show_toast(summary, false, res.failed > 0);
+                    if folder.exists() && res.exported > 0 {
+                        self.show_export_toast(summary, folder, res.failed > 0);
+                    } else {
+                        self.show_toast(summary, false, res.failed > 0);
+                    }
                 }
+                BackendEvent::UpdateCheckFinished(res) => {
+                    self.update_state = match res {
+                        Ok(Some(info)) => UpdateState::Available(info),
+                        Ok(None) => UpdateState::UpToDate,
+                        Err(msg) => UpdateState::Error(msg),
+                    };
+                }
+                BackendEvent::UpdateDownloadProgress {
+                    tag,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_state = UpdateState::Downloading {
+                        tag,
+                        downloaded,
+                        total,
+                    };
+                }
+                BackendEvent::UpdateDownloadFinished(res) => match res {
+                    Ok(tmp_exe) => match updater::apply_windows_update(&tmp_exe) {
+                        Ok(()) => {
+                            self.persist_settings();
+                            std::process::exit(0);
+                        }
+                        Err(msg) => {
+                            self.update_state = UpdateState::Error(msg.clone());
+                            self.show_toast(msg, false, true);
+                        }
+                    },
+                    Err(msg) => {
+                        self.update_state = UpdateState::Error(msg.clone());
+                        self.show_toast(msg, false, true);
+                    }
+                },
                 BackendEvent::PermanentDeleteFinished {
                     deleted_ids,
                     deleted_hashes,
@@ -931,24 +1020,15 @@ impl RustyPhotosApp {
             self.last_grid_refresh = Instant::now();
             self.reload_from_db();
         }
-        if self.active_transport.is_none() && !self.offline_cleared {
-            if let Some(since) = self.offline_since {
-                let elapsed = since.elapsed();
-                if elapsed >= OFFLINE_CACHE_GRACE {
-                    self.clear_displayed_cache();
-                    need_repaint = true;
-                } else {
-                    ctx.request_repaint_after(
-                        OFFLINE_CACHE_GRACE
-                            .saturating_sub(elapsed)
-                            .min(Duration::from_secs(30)),
-                    );
-                }
-            }
-        }
         if need_repaint {
             ctx.request_repaint();
-        } else if self.export_progress.is_some() || self.permanent_delete_busy {
+        } else if self.export_progress.is_some()
+            || self.permanent_delete_busy
+            || matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Downloading { .. }
+            )
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
@@ -969,7 +1049,7 @@ impl RustyPhotosApp {
         }
     }
 
-    fn request_thumbnail(&self, item: &MediaSummary, priority: ThumbPriority) {
+    fn request_thumbnail(&self, item: &MediaSummary, priority: ThumbPriority, distance: u32) {
         if self.textures.contains_key(item.hash.as_ref()) {
             return;
         }
@@ -987,8 +1067,19 @@ impl RustyPhotosApp {
             kind: item.kind,
             size: item.size,
             priority,
+            distance,
             max_video_probe_bytes: self.settings.max_video_probe_mb.saturating_mul(1024 * 1024),
         });
+    }
+
+    fn retry_thumbnail(&mut self, item: &MediaSummary) {
+        let _ = self.db.set_thumb_state(item.id, ThumbState::Pending);
+        if let Some(row) = self.items.iter_mut().find(|m| m.id == item.id) {
+            row.thumb_state = ThumbState::Pending;
+        }
+        self.textures.remove(item.hash.as_ref());
+        self.thumb_pool.reset_retries(Some(item.hash.as_ref()));
+        self.request_thumbnail(item, ThumbPriority::Visible, 0);
     }
 
     fn open_viewer_at(&mut self, index: usize) {
@@ -1077,23 +1168,33 @@ impl RustyPhotosApp {
         self.export_cancel = Some(Arc::clone(&cancel));
         self.thumb_pool.set_paused(true);
         let conflict = self.export_conflict;
+        let dest_clone = dest_dir.clone();
         let event_tx = self.event_tx.clone();
         let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
-        let tx_fwd = event_tx.clone();
-        self.rt.spawn(async move {
-            while let Some(prog) = prog_rx.recv().await {
-                if tx_fwd.send(BackendEvent::ExportUpdate(prog)).is_err() {
-                    break;
-                }
-            }
-        });
+        let tx_prog = event_tx.clone();
         info!(
             "Starting export of {} item(s) to {}",
             selected.len(),
             dest_dir.display()
         );
+        let rt_handle = self.rt.handle().clone();
         self.rt.spawn(async move {
-            let res = export_items(transport, selected, dest_dir, conflict, cancel, prog_tx).await;
+            let handle = rt_handle.spawn(async move {
+                export_items(transport, selected, dest_dir, conflict, cancel, prog_tx).await
+            });
+            // Forward updates directly in order before emitting the guaranteed final event.
+            while let Some(prog) = prog_rx.recv().await {
+                let _ = tx_prog.send(BackendEvent::ExportUpdate(prog));
+            }
+            let res = match handle.await {
+                Ok(r) => r,
+                Err(e) => ExportResult {
+                    destination: dest_clone,
+                    first_error: Some(format!("Export task stopped unexpectedly: {e}")),
+                    failed: 1,
+                    ..ExportResult::default()
+                },
+            };
             let _ = event_tx.send(BackendEvent::ExportFinished(res));
         });
     }
@@ -1119,32 +1220,41 @@ impl RustyPhotosApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = Some(Arc::clone(&cancel));
         self.thumb_pool.set_paused(true);
+        let dest_clone = dest_dir.clone();
         let event_tx = self.event_tx.clone();
         let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
-        let tx_fwd = event_tx.clone();
-        self.rt.spawn(async move {
-            while let Some(prog) = prog_rx.recv().await {
-                if tx_fwd.send(BackendEvent::ExportUpdate(prog)).is_err() {
-                    break;
-                }
-            }
-        });
+        let tx_prog = event_tx.clone();
         info!(
             "Starting full per-folder backup of {} item(s) to {}",
             items_with_folders.len(),
             dest_dir.display()
         );
+        let rt_handle = self.rt.handle().clone();
         self.rt.spawn(async move {
             // Skip already-backed-up files so re-running backup copies only new media.
-            let res = export_library_by_folder(
-                transport,
-                items_with_folders,
-                dest_dir,
-                ExportConflict::Skip,
-                cancel,
-                prog_tx,
-            )
-            .await;
+            let handle = rt_handle.spawn(async move {
+                export_library_by_folder(
+                    transport,
+                    items_with_folders,
+                    dest_dir,
+                    ExportConflict::Skip,
+                    cancel,
+                    prog_tx,
+                )
+                .await
+            });
+            while let Some(prog) = prog_rx.recv().await {
+                let _ = tx_prog.send(BackendEvent::ExportUpdate(prog));
+            }
+            let res = match handle.await {
+                Ok(r) => r,
+                Err(e) => ExportResult {
+                    destination: dest_clone,
+                    first_error: Some(format!("Backup task stopped unexpectedly: {e}")),
+                    failed: 1,
+                    ..ExportResult::default()
+                },
+            };
             let _ = event_tx.send(BackendEvent::ExportFinished(res));
         });
     }
@@ -1164,6 +1274,16 @@ impl RustyPhotosApp {
         // Ctrl+Z undoes the latest move to Recycle Bin (when not typing in a text box).
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
             self.undo_last_delete();
+            return;
+        }
+
+        // Ctrl+A toggles Select all for the active gallery view/folder.
+        if !ctx.wants_keyboard_input()
+            && self.viewer.is_none()
+            && !matches!(self.view, GalleryView::Albums | GalleryView::Settings)
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::A))
+        {
+            self.toggle_select_all();
             return;
         }
 
@@ -1860,8 +1980,8 @@ impl RustyPhotosApp {
                 .corner_radius(CornerRadius::same(RADIUS_CARD as u8))
                 .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_2);
                         ui.label(
                             RichText::new(format!("{} selected", self.selected_ids.len()))
                                 .font(Palette::semibold(FONT_BODY))
@@ -1952,6 +2072,25 @@ impl RustyPhotosApp {
                             }
                         }
 
+                        let all_selected = !self.items.is_empty()
+                            && self.items.iter().all(|m| self.selected_ids.contains(&m.id));
+                        if action_button(
+                            ui,
+                            card_pal,
+                            if all_selected {
+                                EN.action_deselect_all
+                            } else {
+                                EN.action_select_all
+                            },
+                            Some(Icon::Check),
+                            ButtonVariant::Secondary,
+                            !self.items.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.toggle_select_all();
+                        }
+
                         if action_button(
                             ui,
                             card_pal,
@@ -1988,6 +2127,20 @@ impl RustyPhotosApp {
                                         pal.text_primary
                                     }),
                             );
+                            if let Some(folder) = toast.open_folder.clone() {
+                                if action_button(
+                                    ui,
+                                    card_pal,
+                                    EN.action_open_folder,
+                                    Some(Icon::Folder),
+                                    ButtonVariant::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    open_with_system_player(&folder);
+                                }
+                            }
                             if toast.can_undo
                                 && action_button(
                                     ui,
@@ -2125,7 +2278,7 @@ impl RustyPhotosApp {
                                 paint_image_cover(ui, img_rect, tex.id(), tex.size_vec2());
                             } else if let Some(cover_id) = album.cover_media_id {
                                 if let Some(m) = self.items.iter().find(|x| x.id == cover_id) {
-                                    self.request_thumbnail(m, ThumbPriority::Visible);
+                                    self.request_thumbnail(m, ThumbPriority::Visible, 0);
                                 }
                                 let icon_r =
                                     Rect::from_center_size(img_rect.center(), vec2(28.0, 28.0));
@@ -2222,6 +2375,27 @@ impl RustyPhotosApp {
                         .color(pal.accent),
                     );
                 }
+                if !self.items.is_empty() {
+                    let all_sel = self.items.iter().all(|m| self.selected_ids.contains(&m.id));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            pal,
+                            if all_sel {
+                                EN.action_deselect_all
+                            } else {
+                                EN.action_select_all
+                            },
+                            Some(Icon::Check),
+                            ButtonVariant::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_select_all();
+                        }
+                    });
+                }
             });
             ui.add_space(SPACE_2);
         }
@@ -2243,12 +2417,25 @@ impl RustyPhotosApp {
 
         let mut clicked_action: Option<(usize, bool, bool)> = None;
         let mut toggle_date_range: Option<(std::ops::Range<usize>, bool)> = None;
-        let mut to_enqueue: Vec<(MediaSummary, ThumbPriority)> = Vec::new();
+        let mut retry_item: Option<MediaSummary> = None;
+        let mut to_enqueue: Vec<(MediaSummary, ThumbPriority, u32)> = Vec::new();
+        let mut active_hashes: HashSet<String> = HashSet::new();
         let mut tile_rects: Vec<(usize, Rect)> = Vec::new();
+
+        let (view_key, folder_id) = match self.view {
+            GalleryView::AllPhotos => ("all", 0i64),
+            GalleryView::AllVideos => ("videos", 0),
+            GalleryView::Favorites => ("favorites", 0),
+            GalleryView::Albums => ("albums", 0),
+            GalleryView::Album(id) => ("album", id),
+            GalleryView::RecycleBin => ("bin", 0),
+            GalleryView::Settings => ("settings", 0),
+        };
+        let scroll_salt = format!("gallery_scroll_{view_key}_{folder_id}");
 
         let allow_gallery_scroll = self.viewer.is_none() && !ui.ctx().input(|i| i.modifiers.ctrl);
         ScrollArea::vertical()
-            .id_salt("main_gallery_scroll")
+            .id_salt(scroll_salt)
             .enable_scrolling(allow_gallery_scroll)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
@@ -2412,9 +2599,14 @@ impl RustyPhotosApp {
                             } else {
                                 ThumbPriority::Visible
                             };
+                            let vp_mid = viewport.top() + viewport.height() * 0.5;
+                            let row_mid = *y + tile_sz * 0.5;
+                            let row_dist =
+                                ((row_mid - vp_mid).abs() / tile_sz.max(1.0)).round() as u32;
 
                             for (col_idx, item_idx) in range.clone().enumerate() {
                                 let item = &self.items[item_idx];
+                                active_hashes.insert(item.hash.to_string());
                                 let tx = origin.x + (col_idx as f32) * (tile_sz + GRID_GAP);
                                 let ty = origin.y + *y;
                                 let rect =
@@ -2437,8 +2629,27 @@ impl RustyPhotosApp {
                                     self.tex_clock = self.tex_clock.saturating_add(1);
                                     *tick = self.tex_clock;
                                     paint_image_cover(ui, rect, tex.id(), tex.size_vec2());
+                                } else if item.thumb_state == ThumbState::Failed {
+                                    let icon_sz = (tile_sz * 0.24).clamp(18.0, 28.0);
+                                    let icon_r = Rect::from_center_size(
+                                        rect.center() - vec2(0.0, 6.0),
+                                        vec2(icon_sz, icon_sz),
+                                    );
+                                    icons::paint(
+                                        ui.painter(),
+                                        icon_r,
+                                        Icon::ImageOff,
+                                        pal.destructive_text,
+                                    );
+                                    ui.painter().text(
+                                        pos2(rect.center().x, icon_r.bottom() + 10.0),
+                                        Align2::CENTER_CENTER,
+                                        "No preview",
+                                        Palette::regular(FONT_CAPTION),
+                                        pal.text_caption,
+                                    );
                                 } else {
-                                    to_enqueue.push((item.clone(), prio));
+                                    to_enqueue.push((item.clone(), prio, row_dist));
                                     let icon = match item.kind {
                                         MediaKind::Photo => Icon::Photos,
                                         MediaKind::Video => Icon::Video,
@@ -2449,6 +2660,15 @@ impl RustyPhotosApp {
                                         vec2(icon_sz, icon_sz),
                                     );
                                     icons::paint(ui.painter(), icon_r, icon, pal.text_caption);
+                                }
+
+                                if item.thumb_state == ThumbState::Failed {
+                                    resp.context_menu(|ui| {
+                                        if ui.button(EN.action_retry_thumb).clicked() {
+                                            retry_item = Some(item.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
 
                                 if item.kind == MediaKind::Video {
@@ -2548,8 +2768,14 @@ impl RustyPhotosApp {
                 }
             });
 
-        for (item, prio) in to_enqueue {
-            self.request_thumbnail(&item, prio);
+        if self.active_transport.is_some() {
+            self.thumb_pool.set_active_window(&active_hashes);
+        }
+        for (item, prio, dist) in to_enqueue {
+            self.request_thumbnail(&item, prio, dist);
+        }
+        if let Some(item) = retry_item {
+            self.retry_thumbnail(&item);
         }
 
         if let Some((range, deselect)) = toggle_date_range {
@@ -2612,6 +2838,28 @@ impl RustyPhotosApp {
                             DeviceState::NotTrusted => {
                                 (Icon::Lock, EN.state_not_trusted, EN.hint_iphone_trust, true)
                             }
+                            DeviceState::Indexing { found, .. } => (
+                                Icon::Phone,
+                                EN.state_scanning_phone,
+                                if *found > 0 {
+                                    "Streaming photos and videos into the gallery..."
+                                } else {
+                                    "Scanning connected device folders..."
+                                },
+                                false,
+                            ),
+                            DeviceState::Ready if !self.search_text.is_empty() => (
+                                Icon::Search,
+                                "No matching items",
+                                "Try clearing your search or changing the active date filter.",
+                                false,
+                            ),
+                            DeviceState::Ready => (
+                                Icon::Photos,
+                                EN.state_no_media,
+                                "No supported photos or videos were found in this view.",
+                                false,
+                            ),
                             DeviceState::Error(_) => (
                                 Icon::Warning,
                                 EN.state_error,
@@ -2624,7 +2872,12 @@ impl RustyPhotosApp {
                                 "Try clearing your search or changing the active date filter.",
                                 false,
                             ),
-                            _ => (Icon::Usb, EN.state_disconnected, EN.hint_android_usb, true),
+                            _ => (
+                                Icon::Phone,
+                                EN.state_disconnected,
+                                EN.hint_connect_phone,
+                                true,
+                            ),
                         }
                     };
                 icons::paint(ui.painter(), icon_rect, icon, pal.text_caption);
@@ -2903,27 +3156,34 @@ impl RustyPhotosApp {
 
                         ui.add_space(SPACE_3);
                         let mut cap = self.settings.max_cache_mb;
-                        if ui
-                            .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
-                            .changed()
-                        {
-                            self.settings.max_cache_mb = cap;
-                            let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
-                            self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
-                            self.persist_settings();
-                        }
-
                         let mut probe = self.settings.max_video_probe_mb;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut probe, 20..=500)
-                                    .text("Max video probe (MB)"),
-                            )
-                            .changed()
-                        {
-                            self.settings.max_video_probe_mb = probe;
-                            self.persist_settings();
-                        }
+                        ui.scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.widgets.inactive.bg_fill = pal.selected;
+                            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+                            v.widgets.hovered.bg_fill = pal.hover;
+                            v.selection.bg_fill = pal.accent;
+                            if ui
+                                .add(egui::Slider::new(&mut cap, 128..=8192).text("Max cache (MB)"))
+                                .changed()
+                            {
+                                self.settings.max_cache_mb = cap;
+                                let _ = self.cache.set_max_bytes(cap.saturating_mul(1024 * 1024));
+                                self.cache_stats = self.cache.stats().unwrap_or(self.cache_stats);
+                                self.persist_settings();
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut probe, 20..=500)
+                                        .text("Max video probe (MB)"),
+                                )
+                                .changed()
+                            {
+                                self.settings.max_video_probe_mb = probe;
+                                self.persist_settings();
+                            }
+                        });
 
                         ui.add_space(SPACE_2);
                         let mut prefer_adb = self.settings.prefer_adb;
@@ -2949,9 +3209,10 @@ impl RustyPhotosApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(
-                                        "Delete all cached thumbnails from disk? Your phone is never touched.",
-                                    )
+                                    RichText::new(format!(
+                                        "Delete {} of locally cached thumbnails for the current and all previously connected devices? No commands are sent to your phone. Thumbnails regenerate on demand.",
+                                        format_bytes(self.cache_stats.total_bytes)
+                                    ))
                                     .font(Palette::regular(FONT_BODY))
                                     .color(pal.text_primary),
                                 );
@@ -2968,12 +3229,22 @@ impl RustyPhotosApp {
                                     )
                                     .clicked()
                                     {
+                                        let freed = self.cache_stats.total_bytes;
                                         let _ = self.cache.clear();
                                         let _ = self.db.reset_all_thumb_states();
+                                        self.thumb_pool.reset_retries(None);
                                         self.textures.clear();
                                         self.cache_stats = self.cache.stats().unwrap_or_default();
                                         self.confirm_clear_cache = false;
                                         self.reload_from_db();
+                                        self.show_toast(
+                                            format!(
+                                                "Cleared {} of cached thumbnails.",
+                                                format_bytes(freed)
+                                            ),
+                                            false,
+                                            false,
+                                        );
                                     }
                                     if action_button(
                                         ui,
@@ -2988,6 +3259,154 @@ impl RustyPhotosApp {
                                         self.confirm_clear_cache = false;
                                     }
                                 });
+                            });
+                    }
+
+                    ui.add_space(SPACE_5);
+                    let mut start_update_check = false;
+                    let mut start_update_download: Option<ReleaseInfo> = None;
+                    settings_card(ui, pal, "About", |ui| {
+                        ui.label(
+                            RichText::new(format!("RustyPhotos v{}", env!("CARGO_PKG_VERSION")))
+                                .font(Palette::semibold(FONT_BODY))
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(SPACE_1);
+                        ui.label(
+                            RichText::new(
+                                "Manual check against GitHub Releases (ghanenxra/Rusty-Photos). No automatic checks or telemetry.",
+                            )
+                            .font(Palette::regular(FONT_CAPTION))
+                            .color(pal.text_caption),
+                        );
+                        ui.add_space(SPACE_3);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, 0.0);
+                            let busy = matches!(
+                                self.update_state,
+                                UpdateState::Checking | UpdateState::Downloading { .. }
+                            );
+                            if action_button(
+                                ui,
+                                card_pal,
+                                "Check for updates",
+                                Some(Icon::Refresh),
+                                ButtonVariant::Secondary,
+                                !busy,
+                            )
+                            .clicked()
+                            {
+                                start_update_check = true;
+                            }
+                            if let UpdateState::Available(info) = &self.update_state {
+                                if action_button(
+                                    ui,
+                                    card_pal,
+                                    &format!("Update to {}", info.tag),
+                                    Some(Icon::Download),
+                                    ButtonVariant::Primary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    start_update_download = Some(info.clone());
+                                }
+                            }
+                        });
+                        match &self.update_state {
+                            UpdateState::Idle => {}
+                            UpdateState::Checking => {
+                                ui.add_space(SPACE_2);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Checking GitHub Releases...")
+                                            .font(Palette::regular(FONT_SECONDARY))
+                                            .color(pal.text_secondary),
+                                    );
+                                });
+                            }
+                            UpdateState::UpToDate => {
+                                ui.add_space(SPACE_2);
+                                ui.label(
+                                    RichText::new("You are on the latest version.")
+                                        .font(Palette::regular(FONT_SECONDARY))
+                                        .color(pal.success),
+                                );
+                            }
+                            UpdateState::Available(info) => {
+                                ui.add_space(SPACE_2);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Version {} is available ({}).",
+                                        info.tag, info.exe_name
+                                    ))
+                                    .font(Palette::regular(FONT_SECONDARY))
+                                    .color(pal.text_primary),
+                                );
+                            }
+                            UpdateState::Downloading {
+                                tag,
+                                downloaded,
+                                total,
+                            } => {
+                                ui.add_space(SPACE_2);
+                                let frac = if *total > 0 {
+                                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(260.0)
+                                        .fill(pal.accent)
+                                        .text(format!(
+                                            "Downloading {tag}: {}",
+                                            format_bytes(*downloaded)
+                                        )),
+                                );
+                            }
+                            UpdateState::Error(msg) => {
+                                ui.add_space(SPACE_2);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .font(Palette::regular(FONT_SECONDARY))
+                                        .color(pal.destructive_text),
+                                );
+                            }
+                        }
+                    });
+                    if start_update_check {
+                        self.update_state = UpdateState::Checking;
+                        let tx = self.event_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("rp-update-check".to_string())
+                            .spawn(move || {
+                                let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"));
+                                let _ = tx.send(BackendEvent::UpdateCheckFinished(res));
+                            });
+                    }
+                    if let Some(info) = start_update_download {
+                        let tag = info.tag.clone();
+                        self.update_state = UpdateState::Downloading {
+                            tag: tag.clone(),
+                            downloaded: 0,
+                            total: 0,
+                        };
+                        let tx = self.event_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("rp-update-dl".to_string())
+                            .spawn(move || {
+                                let tx_prog = tx.clone();
+                                let tag_prog = tag.clone();
+                                let res = updater::download_and_verify(&info, move |dl, total| {
+                                    let _ = tx_prog.send(BackendEvent::UpdateDownloadProgress {
+                                        tag: tag_prog.clone(),
+                                        downloaded: dl,
+                                        total,
+                                    });
+                                });
+                                let _ = tx.send(BackendEvent::UpdateDownloadFinished(res));
                             });
                     }
                     ui.add_space(SPACE_6);
@@ -3427,11 +3846,14 @@ impl RustyPhotosApp {
         if close {
             self.viewer = None;
         } else if restore_current {
-            self.viewer = None;
+            let next_id_opt = neighbor_after_removing(&self.items, item.id);
             self.restore_items(&[item.id]);
+            match next_id_opt.and_then(|nid| self.items.iter().position(|m| m.id == nid)) {
+                Some(idx) => self.open_viewer_at(idx),
+                None => self.viewer = None,
+            }
         } else if delete_current {
             if is_bin {
-                self.viewer = None;
                 self.confirm_permanent_delete = Some(vec![item]);
             } else {
                 self.move_items_to_recycle_bin(vec![item.id]);
@@ -3863,15 +4285,13 @@ fn disambiguate_album_names(mut albums: Vec<Album>) -> Vec<Album> {
     albums
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn is_cache_expired(last_seen_ts: i64, now_ts: i64) -> bool {
-    now_ts.saturating_sub(last_seen_ts) > OFFLINE_CACHE_GRACE_SECS
+fn neighbor_after_removing(items: &[MediaSummary], removing_id: i64) -> Option<i64> {
+    let idx = items.iter().position(|m| m.id == removing_id)?;
+    if idx > 0 {
+        items.get(idx - 1).map(|m| m.id)
+    } else {
+        items.get(idx + 1).map(|m| m.id)
+    }
 }
 
 /// Gentle, proportional viewer zoom step so trackpads and high-res wheels stay controllable.
@@ -3883,14 +4303,32 @@ fn viewer_zoom_factor(scroll_y: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn mock_summary(id: i64) -> MediaSummary {
+        MediaSummary {
+            id,
+            album_id: 1,
+            effective_ts: 1_700_000_000,
+            size: 100,
+            width: 10,
+            height: 10,
+            duration_ms: 0,
+            kind: MediaKind::Photo,
+            thumb_state: ThumbState::Ready,
+            is_favorite: false,
+            hash: Arc::from(format!("h{id}")),
+            filename: Arc::from(format!("{id}.jpg")),
+            remote_id: Arc::from(format!("r{id}")),
+            path: Arc::from(format!("DCIM/{id}.jpg")),
+        }
+    }
+
     #[test]
-    fn offline_cache_expires_strictly_after_15_minutes() {
-        assert!(!is_cache_expired(1_000, 1_000));
-        assert!(!is_cache_expired(1_000, 1_000 + OFFLINE_CACHE_GRACE_SECS));
-        assert!(is_cache_expired(
-            1_000,
-            1_000 + OFFLINE_CACHE_GRACE_SECS + 1
-        ));
+    fn viewer_neighbor_prefers_previous_then_next_then_none() {
+        let items = vec![mock_summary(10), mock_summary(20), mock_summary(30)];
+        assert_eq!(neighbor_after_removing(&items, 20), Some(10));
+        assert_eq!(neighbor_after_removing(&items, 30), Some(20));
+        assert_eq!(neighbor_after_removing(&items, 10), Some(20));
+        assert_eq!(neighbor_after_removing(&[mock_summary(99)], 99), None);
     }
 
     #[test]

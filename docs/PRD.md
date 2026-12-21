@@ -33,7 +33,7 @@
 | Cold start (cached) | Gallery visible in < 2 s |
 | Scroll performance | 60 fps virtualized grid |
 | Reliability | Unplug-safe WAL cache; clean resume on reconnect |
-| Safety & Privacy | Read-only device access; zero network calls; zero telemetry |
+| Safety & Privacy | Read-only device access; no network calls except the optional manual update check; zero telemetry |
 | Packaging | Portable `.exe` plus optional installer notes |
 
 ## 4. Out of Scope (v1)

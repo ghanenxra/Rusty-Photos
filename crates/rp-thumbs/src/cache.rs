@@ -24,6 +24,9 @@ pub enum ThumbError {
     LockPoisoned,
 }
 
+/// Bumped whenever on-disk thumbnail encoding/decoding changes (e.g. v2 fixes video stride/rotation).
+pub const CACHE_VERSION: &str = "v2";
+
 /// Current disk cache usage snapshot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CacheStats {
@@ -45,6 +48,7 @@ struct CacheState {
     total_bytes: u64,
     clock: u64,
     entries: HashMap<String, EntryMeta>,
+    upgraded: bool,
 }
 
 /// Thread-safe on-disk LRU cache storing thumbnails as `<root>/<2-hex>/<hash>.jpg`.
@@ -55,8 +59,23 @@ pub struct ThumbCache {
 
 impl ThumbCache {
     /// Open or create the thumbnail cache directory and index existing files.
+    /// Automatically wipes cached thumbnails when [`CACHE_VERSION`] changes.
     pub fn open(cache_root: &Path, max_bytes: u64) -> Result<Self, ThumbError> {
         let thumbs_dir = cache_root.join("thumbs");
+        let version_file = cache_root.join("cache_version.txt");
+        let existing_version = fs::read_to_string(&version_file).ok();
+        let upgraded = existing_version
+            .as_deref()
+            .map(str::trim)
+            .map(|v| v != CACHE_VERSION)
+            .unwrap_or(true);
+        if upgraded {
+            if thumbs_dir.exists() {
+                let _ = fs::remove_dir_all(&thumbs_dir);
+            }
+            fs::create_dir_all(cache_root)?;
+            let _ = fs::write(&version_file, CACHE_VERSION);
+        }
         fs::create_dir_all(&thumbs_dir)?;
 
         let mut entries = HashMap::new();
@@ -112,10 +131,16 @@ impl ThumbCache {
                 total_bytes,
                 clock,
                 entries,
+                upgraded,
             })),
         };
         cache.evict_if_needed()?;
         Ok(cache)
+    }
+
+    /// True if this cache directory was cleared because [`CACHE_VERSION`] changed.
+    pub fn was_upgraded(&self) -> bool {
+        self.state.lock().map(|s| s.upgraded).unwrap_or(false)
     }
 
     /// Return the path where `key` lives on disk without touching LRU metadata.
@@ -279,5 +304,24 @@ mod tests {
         cache.clear().expect("clear");
         assert_eq!(cache.stats().expect("stats").files, 0);
         assert!(cache.get("dd0004").expect("get").is_none());
+    }
+
+    #[test]
+    fn version_mismatch_clears_stale_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = ThumbCache::open(dir.path(), 1024).expect("open 1");
+        assert!(old.was_upgraded());
+        old.put("ee0005", b"stale").expect("put stale");
+        drop(old);
+
+        let same = ThumbCache::open(dir.path(), 1024).expect("open same");
+        assert!(!same.was_upgraded());
+        assert!(same.get("ee0005").expect("kept").is_some());
+        drop(same);
+
+        fs::write(dir.path().join("cache_version.txt"), "v1").expect("downgrade");
+        let bumped = ThumbCache::open(dir.path(), 1024).expect("open bumped");
+        assert!(bumped.was_upgraded());
+        assert_eq!(bumped.stats().expect("stats").files, 0);
     }
 }

@@ -181,6 +181,19 @@ pub async fn run_index_scan(
     }
 
     progress.albums = db.refresh_albums(&info.id.0)?;
+    if let Ok(albums) = db.list_albums(&info.id.0) {
+        let summary: Vec<String> = albums
+            .iter()
+            .map(|a| format!("{}={}", a.name, a.item_count))
+            .collect();
+        info!(
+            device = %info.name,
+            total_found = progress.found,
+            album_count = albums.len(),
+            folders = %summary.join(", "),
+            "Indexed folder breakdown"
+        );
+    }
     let elapsed = started.elapsed().as_secs_f32().max(0.001);
     progress.items_per_sec = progress.found as f32 / elapsed;
     progress.done = !progress.aborted;
@@ -442,5 +455,43 @@ mod tests {
             .query_summaries("dev-bin", &MediaFilter::default(), SortOrder::NewestFirst)
             .expect("active");
         assert_eq!(active.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn indexed_folder_counts_match_device_listing() {
+        let db = IndexDb::open_in_memory().expect("open mem db");
+        let entries = vec![
+            sample_entry("DCIM/Camera/a.jpg", 100, 1_700_000_001),
+            sample_entry("DCIM/Camera/b.jpg", 100, 1_700_000_002),
+            sample_entry("DCIM/Camera/c.jpg", 100, 1_700_000_003),
+            sample_entry("Pictures/Screenshots/s1.png", 100, 1_700_000_004),
+            sample_entry("Pictures/WhatsApp Images/w1.jpg", 100, 1_700_000_005),
+            sample_entry("Pictures/WhatsApp Images/w2.jpg", 100, 1_700_000_006),
+        ];
+        let expected_total = entries.len() as u64;
+        let transport: Arc<dyn DeviceTransport> =
+            Arc::new(MockTransport::from_entries("dev-counts", entries));
+        let info = transport.connect().await.expect("connect");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let prog = run_index_scan(
+            transport,
+            &info,
+            db.clone(),
+            ScanOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .await
+        .expect("scan");
+
+        assert_eq!(prog.found, expected_total);
+        assert_eq!(db.count_media("dev-counts").expect("count"), expected_total);
+        let albums = db.list_albums("dev-counts").expect("albums");
+        let map: HashMap<String, u64> =
+            albums.into_iter().map(|a| (a.name, a.item_count)).collect();
+        assert_eq!(map.get("Camera").copied(), Some(3));
+        assert_eq!(map.get("WhatsApp Images").copied(), Some(2));
+        assert_eq!(map.get("Screenshots").copied(), Some(1));
+        assert_eq!(map.values().sum::<u64>(), expected_total);
     }
 }

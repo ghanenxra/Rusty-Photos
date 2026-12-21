@@ -3,11 +3,11 @@
 //! Visible items jump ahead of prefetch and background indexing items so scrolling stays snappy.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rp_core::{
     classify_extension, DeviceTransport, MediaKind, RemoteId, ThumbPriority, ThumbState,
@@ -16,11 +16,13 @@ use rp_index::{parse_exif_header, IndexDb};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::cache::ThumbCache;
 use crate::decode::{decode_and_resize_to_jpeg, resize_rgba_to_jpeg};
 use crate::windows_codecs::{decode_with_wic, extract_video_poster};
+
+const MAX_ATTEMPTS: u8 = 3;
 
 /// Request queued for background thumbnail generation.
 #[derive(Debug, Clone)]
@@ -32,6 +34,8 @@ pub struct ThumbJob {
     pub kind: MediaKind,
     pub size: u64,
     pub priority: ThumbPriority,
+    /// Distance in rows/tiles from the center of the visible viewport (0 = closest).
+    pub distance: u32,
     pub max_video_probe_bytes: u64,
 }
 
@@ -47,6 +51,7 @@ pub struct ThumbResult {
 
 struct PrioritizedJob {
     priority: ThumbPriority,
+    distance: u32,
     seq: u64,
     job: ThumbJob,
 }
@@ -54,13 +59,14 @@ struct PrioritizedJob {
 impl Eq for PrioritizedJob {}
 impl PartialEq for PrioritizedJob {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.seq == other.seq
+        self.priority == other.priority && self.distance == other.distance && self.seq == other.seq
     }
 }
 impl Ord for PrioritizedJob {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority
             .cmp(&other.priority)
+            .then_with(|| other.distance.cmp(&self.distance))
             .then_with(|| self.seq.cmp(&other.seq))
     }
 }
@@ -72,7 +78,10 @@ impl PartialOrd for PrioritizedJob {
 
 struct QueueState {
     heap: BinaryHeap<PrioritizedJob>,
-    in_flight: HashSet<String>,
+    queued: HashMap<String, (ThumbPriority, u32, u64)>,
+    running: HashSet<String>,
+    attempts: HashMap<String, u8>,
+    retries: Vec<(Instant, ThumbJob)>,
     generation: u64,
     shutdown: bool,
 }
@@ -115,7 +124,10 @@ impl ThumbPool {
         let queue = Arc::new((
             Mutex::new(QueueState {
                 heap: BinaryHeap::new(),
-                in_flight: HashSet::new(),
+                queued: HashMap::new(),
+                running: HashSet::new(),
+                attempts: HashMap::new(),
+                retries: Vec::new(),
                 generation: 1,
                 shutdown: false,
             }),
@@ -188,26 +200,73 @@ impl ThumbPool {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
             state.heap.clear();
-            state.in_flight.clear();
+            state.queued.clear();
+            state.running.clear();
+            state.attempts.clear();
+            state.retries.clear();
             state.generation = state.generation.saturating_add(1);
             cvar.notify_all();
         }
     }
 
-    /// Enqueue a thumbnail job if not already queued or actively decoding.
+    /// Cancel queued jobs for rows that scrolled away so visible tiles are never starved.
+    pub fn set_active_window(&self, keep_hashes: &HashSet<String>) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.heap.retain(|item| {
+                item.priority == ThumbPriority::Viewer || keep_hashes.contains(&item.job.hash)
+            });
+            state.queued.retain(|h, (prio, _, _)| {
+                *prio == ThumbPriority::Viewer || keep_hashes.contains(h)
+            });
+            state.retries.retain(|(_, j)| {
+                j.priority == ThumbPriority::Viewer || keep_hashes.contains(&j.hash)
+            });
+        }
+    }
+
+    /// Clear retry history for a single hash (right-click Retry) or all hashes (Clear cache).
+    pub fn reset_retries(&self, hash: Option<&str>) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            if let Some(h) = hash {
+                state.attempts.remove(h);
+                state.retries.retain(|(_, j)| j.hash != h);
+            } else {
+                state.attempts.clear();
+                state.retries.clear();
+            }
+            cvar.notify_all();
+        }
+    }
+
+    /// Enqueue a thumbnail job (or upgrade its priority/distance if already queued farther away).
     pub fn enqueue(&self, job: ThumbJob) {
         let seq = self.seq.fetch_add(1, AtomicOrdering::Relaxed);
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
-            if state.in_flight.contains(&job.hash) {
+            if state.running.contains(&job.hash) {
                 return;
+            }
+            if state.retries.iter().any(|(_, j)| j.hash == job.hash) {
+                return;
+            }
+            if let Some(&(prev_prio, prev_dist, _)) = state.queued.get(&job.hash) {
+                let is_better = job.priority > prev_prio
+                    || (job.priority == prev_prio && job.distance < prev_dist);
+                if !is_better {
+                    return;
+                }
             }
             if state.heap.len() > 2048 && job.priority == ThumbPriority::Background {
                 return;
             }
-            state.in_flight.insert(job.hash.clone());
+            state
+                .queued
+                .insert(job.hash.clone(), (job.priority, job.distance, seq));
             state.heap.push(PrioritizedJob {
                 priority: job.priority,
+                distance: job.distance,
                 seq,
                 job,
             });
@@ -241,6 +300,14 @@ impl Drop for ThumbPool {
     }
 }
 
+fn retry_backoff(attempt: u8) -> Duration {
+    match attempt {
+        1 => Duration::from_millis(400),
+        2 => Duration::from_millis(1200),
+        _ => Duration::from_millis(2500),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     queue: Arc<(Mutex<QueueState>, Condvar)>,
@@ -261,45 +328,135 @@ fn worker_loop(
             let Ok(mut state) = lock.lock() else {
                 break;
             };
-            while (state.heap.is_empty() || paused.load(AtomicOrdering::Relaxed))
-                && !state.shutdown
-                && !stop.load(AtomicOrdering::Relaxed)
-            {
-                let Ok(guard) = cvar.wait(state) else {
+            'pop: loop {
+                if state.shutdown || stop.load(AtomicOrdering::Relaxed) {
                     return;
-                };
-                state = guard;
+                }
+                if paused.load(AtomicOrdering::Relaxed) {
+                    let Ok(guard) = cvar.wait(state) else {
+                        return;
+                    };
+                    state = guard;
+                    continue;
+                }
+
+                // Promote any due retry jobs back onto the priority heap.
+                let now = Instant::now();
+                let mut ready = Vec::new();
+                state.retries.retain(|(due, j)| {
+                    if *due <= now {
+                        ready.push(j.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (offset, rj) in ready.into_iter().enumerate() {
+                    let rseq = offset as u64;
+                    state
+                        .queued
+                        .insert(rj.hash.clone(), (rj.priority, rj.distance, rseq));
+                    state.heap.push(PrioritizedJob {
+                        priority: rj.priority,
+                        distance: rj.distance,
+                        seq: rseq,
+                        job: rj,
+                    });
+                }
+
+                // Pop next non-stale entry matching state.queued.
+                while let Some(item) = state.heap.pop() {
+                    let is_current = state.queued.get(&item.job.hash).is_some_and(|&(p, d, s)| {
+                        p == item.priority && d == item.distance && s == item.seq
+                    });
+                    if is_current {
+                        state.queued.remove(&item.job.hash);
+                        state.running.insert(item.job.hash.clone());
+                        break 'pop (item.job, state.generation);
+                    }
+                }
+
+                // No ready job: wait until notified or next retry deadline.
+                if let Some(next_due) = state.retries.iter().map(|(d, _)| *d).min() {
+                    let wait_for = next_due.saturating_duration_since(Instant::now());
+                    let Ok((guard, _)) = cvar.wait_timeout(state, wait_for) else {
+                        return;
+                    };
+                    state = guard;
+                } else {
+                    let Ok(guard) = cvar.wait(state) else {
+                        return;
+                    };
+                    state = guard;
+                }
             }
-            if state.shutdown || stop.load(AtomicOrdering::Relaxed) {
-                break;
-            }
-            let Some(item) = state.heap.pop() else {
-                continue;
-            };
-            (item.job, state.generation)
         };
 
         let result = process_job(&job, &transport_slot, &cache, &db, &rt, decode_edge_px);
 
-        let (lock, _) = &*queue;
-        let current_gen = if let Ok(mut state) = lock.lock() {
-            state.in_flight.remove(&job.hash);
-            state.generation
+        let (lock, cvar) = &*queue;
+        let (same_gen, final_result) = if let Ok(mut state) = lock.lock() {
+            state.running.remove(&job.hash);
+            if state.generation != gen {
+                (false, result)
+            } else if result.state == ThumbState::Ready
+                || result.state == ThumbState::SkippedTooLarge
+            {
+                state.attempts.remove(&job.hash);
+                (true, result)
+            } else if result.state == ThumbState::Failed {
+                let tries = state.attempts.entry(job.hash.clone()).or_insert(0);
+                *tries = tries.saturating_add(1);
+                let attempt = *tries;
+                if attempt < MAX_ATTEMPTS {
+                    let delay = retry_backoff(attempt);
+                    warn!(
+                        file = %job.filename,
+                        remote_id = %job.remote_id,
+                        attempt,
+                        max_attempts = MAX_ATTEMPTS,
+                        delay_ms = delay.as_millis() as u64,
+                        "Thumbnail generation failed; scheduling retry"
+                    );
+                    state.retries.push((Instant::now() + delay, job.clone()));
+                    cvar.notify_one();
+                    (
+                        true,
+                        ThumbResult {
+                            state: ThumbState::Pending,
+                            ..result
+                        },
+                    )
+                } else {
+                    warn!(
+                        file = %job.filename,
+                        remote_id = %job.remote_id,
+                        attempts = attempt,
+                        "Thumbnail generation permanently failed after retries"
+                    );
+                    let _ = db.set_thumb_state(job.media_id, ThumbState::Failed);
+                    (true, result)
+                }
+            } else {
+                (true, result)
+            }
         } else {
-            gen
+            (false, result)
         };
 
-        if current_gen == gen {
-            let total = generated_count.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-            if total % 500 == 0 {
-                let elapsed = started_at.elapsed().as_secs_f32().max(0.001);
-                info!(
-                    thumbs = total,
-                    rate = format!("{:.1} thumbs/s", total as f32 / elapsed),
-                    "Thumbnail pipeline progress"
-                );
+        if same_gen {
+            if final_result.state == ThumbState::Ready {
+                let total = generated_count.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                if total % 500 == 0 {
+                    let elapsed = started_at.elapsed().as_secs_f32().max(0.001);
+                    info!(
+                        thumbs = total,
+                        rate = format!("{:.1} thumbs/s", total as f32 / elapsed),
+                        "Thumbnail pipeline progress"
+                    );
+                }
             }
-            let _ = result_tx.send(result);
+            let _ = result_tx.send(final_result);
         }
     }
 }
@@ -337,18 +494,36 @@ fn process_job(
     let rid = RemoteId(job.remote_id.clone());
 
     // 2. Prefer device-side embedded thumbnail (avoids full USB download).
-    if let Ok(Some(raw_thumb)) = rt.block_on(transport.read_thumbnail(&rid)) {
-        if let Ok((jpeg, w, h)) = decode_and_resize_to_jpeg(&raw_thumb, None, decode_edge_px, 82) {
-            let _ = cache.put(&job.hash, &jpeg);
-            let _ = db.set_thumb_state(job.media_id, ThumbState::Ready);
-            let _ = db.update_media_metadata(job.media_id, None, Some(w), Some(h), None);
-            return ThumbResult {
-                media_id: job.media_id,
-                hash: job.hash.clone(),
-                jpeg_bytes: Some(jpeg),
-                state: ThumbState::Ready,
-                from_cache: false,
-            };
+    match rt.block_on(transport.read_thumbnail(&rid)) {
+        Ok(Some(raw_thumb)) => {
+            match decode_and_resize_to_jpeg(&raw_thumb, None, decode_edge_px, 82) {
+                Ok((jpeg, w, h)) => {
+                    let _ = cache.put(&job.hash, &jpeg);
+                    let _ = db.set_thumb_state(job.media_id, ThumbState::Ready);
+                    let _ = db.update_media_metadata(job.media_id, None, Some(w), Some(h), None);
+                    return ThumbResult {
+                        media_id: job.media_id,
+                        hash: job.hash.clone(),
+                        jpeg_bytes: Some(jpeg),
+                        state: ThumbState::Ready,
+                        from_cache: false,
+                    };
+                }
+                Err(e) => {
+                    debug!(
+                        file = %job.filename,
+                        "Device embedded thumbnail decode failed; falling back: {e}"
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            warn!(
+                file = %job.filename,
+                remote_id = %job.remote_id,
+                "Device embedded thumbnail read failed; falling back: {e}"
+            );
         }
     }
 
@@ -356,8 +531,8 @@ fn process_job(
     let fmt = classify_extension(&job.filename);
     let mut orientation = None;
     if job.kind == MediaKind::Photo {
-        if let Ok(header) = rt.block_on(transport.read_range(&rid, 0..131_072)) {
-            if !header.is_empty() {
+        match rt.block_on(transport.read_range(&rid, 0..131_072)) {
+            Ok(header) if !header.is_empty() => {
                 let exif = parse_exif_header(&header);
                 orientation = exif.orientation;
                 if exif.taken_at.is_some() || exif.width.is_some() || exif.height.is_some() {
@@ -370,20 +545,34 @@ fn process_job(
                     );
                 }
                 if let Some(embedded) = exif.embedded_thumbnail {
-                    if let Ok((jpeg, _, _)) =
-                        decode_and_resize_to_jpeg(&embedded, orientation, decode_edge_px, 82)
-                    {
-                        let _ = cache.put(&job.hash, &jpeg);
-                        let _ = db.set_thumb_state(job.media_id, ThumbState::Ready);
-                        return ThumbResult {
-                            media_id: job.media_id,
-                            hash: job.hash.clone(),
-                            jpeg_bytes: Some(jpeg),
-                            state: ThumbState::Ready,
-                            from_cache: false,
-                        };
+                    match decode_and_resize_to_jpeg(&embedded, orientation, decode_edge_px, 82) {
+                        Ok((jpeg, _, _)) => {
+                            let _ = cache.put(&job.hash, &jpeg);
+                            let _ = db.set_thumb_state(job.media_id, ThumbState::Ready);
+                            return ThumbResult {
+                                media_id: job.media_id,
+                                hash: job.hash.clone(),
+                                jpeg_bytes: Some(jpeg),
+                                state: ThumbState::Ready,
+                                from_cache: false,
+                            };
+                        }
+                        Err(e) => {
+                            debug!(
+                                file = %job.filename,
+                                "EXIF embedded thumbnail decode failed; falling back: {e}"
+                            );
+                        }
                     }
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    file = %job.filename,
+                    remote_id = %job.remote_id,
+                    "Partial EXIF range read failed; falling back: {e}"
+                );
             }
         }
     }
@@ -407,8 +596,11 @@ fn process_job(
     let raw_photo = match rt.block_on(read_stream_capped(&transport, &rid, 64 * 1024 * 1024)) {
         Ok(b) => b,
         Err(e) => {
-            debug!("Failed to stream photo {}: {e}", job.filename);
-            let _ = db.set_thumb_state(job.media_id, ThumbState::Failed);
+            warn!(
+                file = %job.filename,
+                remote_id = %job.remote_id,
+                "Failed to stream full photo for thumbnail: {e}"
+            );
             return ThumbResult {
                 media_id: job.media_id,
                 hash: job.hash.clone(),
@@ -445,8 +637,11 @@ fn process_job(
             }
         }
         Err(e) => {
-            debug!("Decode failed for {}: {e}", job.filename);
-            let _ = db.set_thumb_state(job.media_id, ThumbState::Failed);
+            warn!(
+                file = %job.filename,
+                remote_id = %job.remote_id,
+                "Photo decode failed for thumbnail: {e}"
+            );
             ThumbResult {
                 media_id: job.media_id,
                 hash: job.hash.clone(),
@@ -471,28 +666,14 @@ fn generate_video_thumb(
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("mp4");
-    let Ok(tmp) = tempfile::Builder::new()
+    let tmp = match tempfile::Builder::new()
         .prefix("rp-vid-")
         .suffix(&format!(".{ext}"))
         .tempfile()
-    else {
-        return ThumbResult {
-            media_id: job.media_id,
-            hash: job.hash.clone(),
-            jpeg_bytes: None,
-            state: ThumbState::Failed,
-            from_cache: false,
-        };
-    };
-
-    let bytes = match rt.block_on(read_stream_capped(
-        transport,
-        rid,
-        job.max_video_probe_bytes,
-    )) {
-        Ok(b) => b,
-        Err(_) => {
-            let _ = db.set_thumb_state(job.media_id, ThumbState::Failed);
+    {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(file = %job.filename, "Could not create temp video file: {e}");
             return ThumbResult {
                 media_id: job.media_id,
                 hash: job.hash.clone(),
@@ -502,7 +683,30 @@ fn generate_video_thumb(
             };
         }
     };
-    if std::fs::write(tmp.path(), &bytes).is_err() {
+
+    let bytes = match rt.block_on(read_stream_capped(
+        transport,
+        rid,
+        job.max_video_probe_bytes,
+    )) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(
+                file = %job.filename,
+                remote_id = %job.remote_id,
+                "Failed to stream video for poster frame: {e}"
+            );
+            return ThumbResult {
+                media_id: job.media_id,
+                hash: job.hash.clone(),
+                jpeg_bytes: None,
+                state: ThumbState::Failed,
+                from_cache: false,
+            };
+        }
+    };
+    if let Err(e) = std::fs::write(tmp.path(), &bytes) {
+        warn!(file = %job.filename, "Failed to write temp video file: {e}");
         return ThumbResult {
             media_id: job.media_id,
             hash: job.hash.clone(),
@@ -530,11 +734,11 @@ fn generate_video_thumb(
             }
         }
         Err(e) => {
-            debug!(
-                "Video poster extraction unavailable for {}: {e}",
-                job.filename
+            warn!(
+                file = %job.filename,
+                remote_id = %job.remote_id,
+                "Video poster extraction failed: {e}"
             );
-            let _ = db.set_thumb_state(job.media_id, ThumbState::Failed);
             ThumbResult {
                 media_id: job.media_id,
                 hash: job.hash.clone(),
@@ -567,4 +771,127 @@ async fn read_stream_capped(
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlakyTransport {
+        fail_times: usize,
+        calls: AtomicUsize,
+        png: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceTransport for FlakyTransport {
+        async fn connect(&self) -> Result<rp_core::DeviceInfo, rp_core::TransportError> {
+            Err(rp_core::TransportError::Unsupported("unused".into()))
+        }
+        fn list_media(
+            &self,
+        ) -> futures_core::stream::BoxStream<
+            '_,
+            Result<rp_core::RemoteEntry, rp_core::TransportError>,
+        > {
+            Box::pin(futures_util::stream::empty())
+        }
+        async fn read_thumbnail(
+            &self,
+            _id: &RemoteId,
+        ) -> Result<Option<Vec<u8>>, rp_core::TransportError> {
+            let n = self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+            if n < self.fail_times {
+                Err(rp_core::TransportError::Io("transient busy".into()))
+            } else {
+                Ok(Some(self.png.clone()))
+            }
+        }
+        async fn read_range(
+            &self,
+            _id: &RemoteId,
+            _range: std::ops::Range<u64>,
+        ) -> Result<bytes::Bytes, rp_core::TransportError> {
+            Err(rp_core::TransportError::Io("transient busy".into()))
+        }
+        async fn open_stream(
+            &self,
+            _id: &RemoteId,
+        ) -> Result<Box<dyn tokio::io::AsyncRead + Send + Unpin>, rp_core::TransportError> {
+            Err(rp_core::TransportError::Io("transient busy".into()))
+        }
+        fn events(&self) -> futures_core::stream::BoxStream<'static, rp_core::DeviceEvent> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_transient_failure_and_recovers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cache = ThumbCache::open(dir.path(), 1024 * 1024).expect("cache");
+        let db = IndexDb::open_in_memory().expect("db");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pool = ThumbPool::start(1, 128, cache, db, Handle::current(), tx);
+        let tr: Arc<dyn DeviceTransport> = Arc::new(FlakyTransport {
+            fail_times: 2,
+            calls: AtomicUsize::new(0),
+            png: crate::decode::encode_solid_png_for_test(64, 64, [20, 120, 80]),
+        });
+        pool.set_transport(Some(tr));
+        pool.enqueue(ThumbJob {
+            media_id: 1,
+            hash: "flaky-1".into(),
+            remote_id: "r1".into(),
+            filename: "a.png".into(),
+            kind: MediaKind::Photo,
+            size: 100,
+            priority: ThumbPriority::Visible,
+            distance: 0,
+            max_video_probe_bytes: 10_000,
+        });
+
+        let mut got_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Ok(Some(res)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                if res.state == ThumbState::Ready {
+                    got_ready = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_ready, "expected retry to recover on 3rd attempt");
+    }
+
+    #[tokio::test]
+    async fn prunes_scrolled_away_queued_jobs() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cache = ThumbCache::open(dir.path(), 1024 * 1024).expect("cache");
+        let db = IndexDb::open_in_memory().expect("db");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pool = ThumbPool::start(1, 128, cache, db, Handle::current(), tx);
+        pool.set_paused(true);
+        for i in 0..5 {
+            pool.enqueue(ThumbJob {
+                media_id: i,
+                hash: format!("h-{i}"),
+                remote_id: format!("r-{i}"),
+                filename: format!("{i}.png"),
+                kind: MediaKind::Photo,
+                size: 100,
+                priority: ThumbPriority::Visible,
+                distance: i as u32,
+                max_video_probe_bytes: 10_000,
+            });
+        }
+        let mut keep = HashSet::new();
+        keep.insert("h-4".to_string());
+        pool.set_active_window(&keep);
+        let (lock, _) = &*pool.queue;
+        let q = lock.lock().expect("lock");
+        assert_eq!(q.queued.len(), 1);
+        assert!(q.queued.contains_key("h-4"));
+    }
 }

@@ -12,6 +12,7 @@ use rp_core::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tracing::warn;
 
 /// Copy selected items flat into `dest_dir` with conflict handling and timestamp preservation.
 pub async fn export_items(
@@ -107,6 +108,27 @@ async fn export_pairs(
         let copy_res = stream_to_file(&transport, &item.remote_id, &tmp_path, &cancel).await;
         match copy_res {
             Ok(Some(written)) => {
+                if item.size > 0 && written == 0 {
+                    let _ = fs::remove_file(&tmp_path);
+                    let msg = format!(
+                        "{}: exported 0 bytes (expected {} B)",
+                        item.filename, item.size
+                    );
+                    warn!("{msg}");
+                    result.failed += 1;
+                    if result.first_error.is_none() {
+                        result.first_error = Some(msg);
+                    }
+                    continue;
+                }
+                if item.size > 0 && written != item.size {
+                    warn!(
+                        file = %item.filename,
+                        expected_bytes = item.size,
+                        written_bytes = written,
+                        "Exported byte count differs from indexed remote size"
+                    );
+                }
                 if let Err(e) = fs::rename(&tmp_path, &target) {
                     let _ = fs::remove_file(&tmp_path);
                     result.failed += 1;
@@ -312,5 +334,120 @@ mod tests {
         assert!(dir.path().join("Telegram Images").join("tg.png").exists());
         assert!(!dir.path().join("All Photos").exists());
         assert!(!dir.path().join("All Videos").exists());
+    }
+
+    #[tokio::test]
+    async fn export_preserves_exact_original_bytes_and_rejects_empty_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockTransport::synthetic(1));
+        let mut reader = mock
+            .open_stream(&RemoteId("mock-0".into()))
+            .await
+            .expect("open");
+        let mut expected_bytes = Vec::new();
+        reader.read_to_end(&mut expected_bytes).await.expect("read");
+        assert!(!expected_bytes.is_empty());
+
+        let tr: Arc<dyn DeviceTransport> = mock;
+        let item = MediaSummary {
+            id: 1,
+            album_id: 1,
+            effective_ts: 1_700_000_000,
+            size: expected_bytes.len() as u64,
+            width: 100,
+            height: 100,
+            duration_ms: 0,
+            kind: MediaKind::Photo,
+            thumb_state: ThumbState::Ready,
+            is_favorite: false,
+            hash: Arc::from("h1"),
+            filename: Arc::from("orig.png"),
+            remote_id: Arc::from("mock-0"),
+            path: Arc::from("DCIM/Camera/orig.png"),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let res = export_items(
+            tr,
+            vec![item],
+            dir.path().to_path_buf(),
+            ExportConflict::Overwrite,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .await;
+        assert_eq!(res.exported, 1);
+        assert_eq!(res.failed, 0);
+        let written = fs::read(dir.path().join("orig.png")).expect("read exported");
+        assert_eq!(written, expected_bytes);
+
+        // A missing/empty remote stream must fail loudly when indexed size > 0.
+        struct EmptyStreamTransport;
+        #[async_trait::async_trait]
+        impl DeviceTransport for EmptyStreamTransport {
+            async fn connect(&self) -> Result<rp_core::DeviceInfo, rp_core::TransportError> {
+                Err(rp_core::TransportError::Unsupported("unused".into()))
+            }
+            fn list_media(
+                &self,
+            ) -> futures_core::stream::BoxStream<
+                '_,
+                Result<rp_core::RemoteEntry, rp_core::TransportError>,
+            > {
+                Box::pin(futures_util::stream::empty())
+            }
+            async fn read_thumbnail(
+                &self,
+                _id: &RemoteId,
+            ) -> Result<Option<Vec<u8>>, rp_core::TransportError> {
+                Ok(None)
+            }
+            async fn read_range(
+                &self,
+                _id: &RemoteId,
+                _range: std::ops::Range<u64>,
+            ) -> Result<bytes::Bytes, rp_core::TransportError> {
+                Ok(bytes::Bytes::new())
+            }
+            async fn open_stream(
+                &self,
+                _id: &RemoteId,
+            ) -> Result<Box<dyn tokio::io::AsyncRead + Send + Unpin>, rp_core::TransportError>
+            {
+                Ok(Box::new(std::io::Cursor::new(Vec::<u8>::new())))
+            }
+            fn events(&self) -> futures_core::stream::BoxStream<'static, rp_core::DeviceEvent> {
+                Box::pin(futures_util::stream::empty())
+            }
+        }
+        let empty_tr: Arc<dyn DeviceTransport> = Arc::new(EmptyStreamTransport);
+        let bad_item = MediaSummary {
+            id: 2,
+            album_id: 1,
+            effective_ts: 1_700_000_000,
+            size: 4096,
+            width: 100,
+            height: 100,
+            duration_ms: 0,
+            kind: MediaKind::Photo,
+            thumb_state: ThumbState::Ready,
+            is_favorite: false,
+            hash: Arc::from("h2"),
+            filename: Arc::from("missing.jpg"),
+            remote_id: Arc::from("does-not-exist"),
+            path: Arc::from("DCIM/Camera/missing.jpg"),
+        };
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let res2 = export_items(
+            empty_tr,
+            vec![bad_item],
+            dir.path().to_path_buf(),
+            ExportConflict::Overwrite,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        )
+        .await;
+        assert_eq!(res2.exported, 0);
+        assert_eq!(res2.failed, 1);
+        assert!(!dir.path().join("missing.jpg").exists());
     }
 }

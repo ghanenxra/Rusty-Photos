@@ -9,6 +9,7 @@ mod grid;
 mod icons;
 mod settings;
 mod theme;
+mod updater;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +34,7 @@ use crate::grid::GridLayout;
 use crate::settings::{app_data_dir, load_settings};
 
 fn main() -> Result<()> {
+    updater::cleanup_old_exe();
     let args: Vec<String> = std::env::args().collect();
     let mock_count = parse_usize_flag(&args, "--mock-count");
     let bench_count = parse_usize_flag(&args, "--bench-stress");
@@ -57,6 +59,7 @@ fn main() -> Result<()> {
     let open_dropdown_dates =
         parse_str_flag(&args, "--open-dropdown").is_some_and(|s| s == "dates");
     let seed_bin = parse_usize_flag(&args, "--seed-bin").unwrap_or(0);
+    let mark_first_failed = args.iter().any(|a| a == "--mark-first-failed");
     let data_dir_override = parse_str_flag(&args, "--data-dir").map(std::path::PathBuf::from);
 
     let base_dir = data_dir_override.unwrap_or_else(app_data_dir);
@@ -108,6 +111,7 @@ fn main() -> Result<()> {
         select_first,
         open_dropdown_dates,
         seed_bin,
+        mark_first_failed,
     };
 
     eframe::run_native(
