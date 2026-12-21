@@ -24,7 +24,9 @@ Maintainer accounts on GitHub and SignPath use multi-factor authentication (MFA)
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-In detail:
+Full details are documented in [docs/PRIVACY.md](PRIVACY.md).
+
+In summary:
 
 - **No telemetry or tracking:** RustyPhotos contains no analytics, advertisements, crash reporting, or automatic background network requests.
 - **Optional manual updates:** Under **Settings -> About**, clicking **Check for updates** or **Update** sends an HTTPS request solely to GitHub Releases for `ghanenxra/Rusty-Photos`, downloads the selected release executable and `SHA256SUMS.txt`, and verifies the SHA-256 hash before replacing the local binary.
