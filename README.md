@@ -5,6 +5,18 @@
 <h1 align="center">RustyPhotos</h1>
 
 <p align="center">
+  <a href="https://github.com/ghanenxra/Rusty-Photos/actions/workflows/ci.yml">
+    <img src="https://github.com/ghanenxra/Rusty-Photos/actions/workflows/ci.yml/badge.svg" alt="CI status" />
+  </a>
+  <a href="https://github.com/ghanenxra/Rusty-Photos/releases/latest">
+    <img src="https://img.shields.io/github/v/release/ghanenxra/Rusty-Photos?label=release" alt="Latest release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/ghanenxra/Rusty-Photos" alt="MIT license" />
+  </a>
+</p>
+
+<p align="center">
   A lightweight native Windows 10/11 desktop app written in Rust that displays your USB-connected Android phone or iPhone gallery like a native phone gallery app: <strong>All Photos</strong>, <strong>All Videos</strong>, <strong>Albums/Folders</strong>, <strong>Favorites</strong> (when exposed by the device), and <strong>Recycle Bin</strong>.
 </p>
 
