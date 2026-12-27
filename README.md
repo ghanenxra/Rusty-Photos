@@ -23,6 +23,8 @@
 <p align="center">
   <a href="https://github.com/ghanenxra/Rusty-Photos/releases/latest">Download v1.3.0 (.exe)</a>
   ·
+  <a href="https://ghanenxra.github.io/Rusty-Photos/">Website</a>
+  ·
   <a href="#what-it-does">What It Does</a>
   ·
   <a href="#known-limitations">Limitations</a>
@@ -76,7 +78,7 @@ No Electron, no bundled browser, no accounts, and no telemetry.
 | `crates/rp-index` | Bundled SQLite WAL index (`rusqlite`), batched scanner, incremental diff, and EXIF parser (`kamadak-exif`). |
 | `crates/rp-thumbs` | Disk LRU cache (v2), `fast_image_resize` downscaler, EXIF orientation, WIC HEIC + Media Foundation video helpers, retry priority pool. |
 | `crates/rp-app` | `eframe`/`egui` desktop UI, virtualized grid, zoom/pan viewer, exporter, WinHTTP/BCrypt updater, and headless stress bench. |
-| `website/` | Standalone React + TypeScript + Vite landing page (added in PR #2) with direct `v1.3.0` download links, SHA-256 reference, setup steps, and FAQ. |
+| `website/` | Standalone React + TypeScript + Vite landing page (PR #2), deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to [ghanenxra.github.io/Rusty-Photos](https://ghanenxra.github.io/Rusty-Photos/). |
 | `docs/` | [PRD](docs/PRD.md), [Architecture](docs/ARCHITECTURE.md), [Device Notes](docs/DEVICE_NOTES.md), [Privacy Policy](docs/PRIVACY.md), and [Code Signing Policy](docs/CODE_SIGNING_POLICY.md). |
 
 ## Build & Run
